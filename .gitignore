@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual env
+.venv/
+venv/
+
+# Secrets
+.env
+
+# Local data
+data/cache/
+data/runs/
+*.sqlite3
+*.db
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Editor
+.vscode/
+.idea/
+.DS_Store
