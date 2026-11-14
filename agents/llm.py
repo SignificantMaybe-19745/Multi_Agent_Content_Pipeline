@@ -35,7 +35,7 @@ def get_llm(provider: str | None = None, temperature: float = 0.0):
         return ChatGoogleGenerativeAI(
             model=model,
             temperature=temperature,
-            google_api_key=api_key,
+            google_api_key=api_key,timeout=120, max_retries=1
         )
 
     if provider == "groq":
@@ -46,7 +46,7 @@ def get_llm(provider: str | None = None, temperature: float = 0.0):
         return ChatGroq(
             model=model,
             temperature=temperature,
-            groq_api_key=require_env("GROQ_API_KEY"),
+            groq_api_key=require_env("GROQ_API_KEY"),timeout=120, max_retries=1
         )
 
     raise ValueError(f"Unsupported provider: {provider}. Use gemini or groq.")
