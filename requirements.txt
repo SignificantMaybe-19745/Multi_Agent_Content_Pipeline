@@ -49,10 +49,13 @@ pydantic==2.14.3
 pydantic_core==2.50.4
 python-dotenv==1.2.4
 PyYAML==6.0.3
+regex==2026.11.9
 requests==2.34.2
 requests-toolbelt==1.0.0
 sniffio==1.3.1
+tavily-python==0.8.5
 tenacity==9.1.4
+tiktoken==0.14.0
 truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
