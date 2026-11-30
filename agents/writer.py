@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from agents.llm import invoke_llm_with_fallback
-from agents.researcher import ResearchOutput
 from graph.state import Source
 
 
@@ -40,6 +39,7 @@ STRICT RULES:
 8. Concrete examples, numbers, or specific claims only.
 9. Professional but sharp tone. Not corporate-speak.
 10. End with a concise takeaway or question.
+11. Write citations as separate brackets like [S1][S2], never [S1,S2].
 
 If the sources do not support a claim, DO NOT make it.
 """
@@ -59,9 +59,15 @@ STRICT RULES:
 8. Maintain analytical depth, not surface-level summary.
 9. Cite multiple sources when they reinforce each other.
 10. If sources conflict, acknowledge the disagreement explicitly.
+11. Write citations as separate brackets like [S1][S2], never [S1,S2].
 
 If the sources do not support a claim, DO NOT make it.
 """
+
+_CITATION_GROUP = re.compile(r"\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
+_SOURCE_ID = re.compile(r"S\d+")
+# Split on sentence-ending punctuation, but not when a citation like "[S1]" follows.
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?!\[\s*S\d)")
 
 
 def _build_source_reference(sources: list[Source]) -> str:
@@ -73,21 +79,55 @@ def _build_source_reference(sources: list[Source]) -> str:
 
 
 def _extract_cited_ids(draft: str) -> list[str]:
-    matches = re.findall(r"\[S(\d+)\]", draft)
-    seen = set()
-    result = []
-    for m in matches:
-        sid = f"S{m}"
-        if sid not in seen:
-            seen.add(sid)
-            result.append(sid)
+    """Return unique source IDs in order of first appearance.
+
+    Handles [S1], [S1][S2], [S1,S2] and [S1, S2].
+    """
+    seen: set[str] = set()
+    result: list[str] = []
+    for group in _CITATION_GROUP.findall(draft):
+        for sid in _SOURCE_ID.findall(group):
+            if sid not in seen:
+                seen.add(sid)
+                result.append(sid)
     return result
 
 
 def _validate_citations(draft: str, valid_ids: set[str]) -> list[str]:
     cited = _extract_cited_ids(draft)
-    invalid = [c for c in cited if c not in valid_ids]
-    return invalid
+    return [c for c in cited if c not in valid_ids]
+
+
+def _split_sentences(text: str) -> list[str]:
+    sentences: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            sentences.extend(p.strip() for p in _SENTENCE_SPLIT.split(line) if p.strip())
+    return sentences
+
+
+def find_uncited_sentences(draft: str, min_words: int = 6) -> list[str]:
+    """Return sentences that look like factual claims but carry no [S#] citation.
+
+    Zero-token guard against invented examples. Heuristic: questions, short
+    fragments, headings, table rows and "Takeaway" lines are ignored.
+    """
+    flagged: list[str] = []
+    for sentence in _split_sentences(draft):
+        if len(sentence.split()) < min_words:
+            continue
+        if sentence.endswith("?"):
+            continue
+        stripped = sentence.lstrip()
+        if stripped.startswith("#") or stripped.startswith("|"):
+            continue
+        if stripped.lstrip("*_#> ").lower().startswith("takeaway"):
+            continue
+        if _CITATION_GROUP.search(sentence):
+            continue
+        flagged.append(sentence)
+    return flagged
 
 
 def write_draft(
@@ -141,9 +181,7 @@ Write the draft now. Remember: every factual statement needs a citation like [S1
         )
 
     cited_ids = _extract_cited_ids(draft)
-    uncited_sources = valid_ids - set(cited_ids)
 
-    # Warning, not failure. Some sources may legitimately not be used.
     if len(cited_ids) == 0:
         raise RuntimeError("Writer produced a draft with ZERO citations. This violates the hard rule.")
 
@@ -153,3 +191,91 @@ Write the draft now. Remember: every factual statement needs a citation like [S1
         draft=draft,
         source_ids_used=cited_ids,
     )
+
+
+class FlaggedClaim(BaseModel):
+    """One problem the writer must fix during revision."""
+
+    claim_id: str
+    text: str
+    verdict: Literal["CONTRADICTED", "UNSUPPORTED", "UNCITED"]
+    reason: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+
+
+REVISION_SYSTEM_PROMPT = """You are a meticulous writer fixing a post that failed fact-checking.
+
+You receive the CURRENT DRAFT, FLAGGED CLAIMS and EDITOR NOTES. Revise the draft.
+
+STRICT RULES:
+1. Fix ONLY what is flagged. Keep every unflagged sentence exactly as written, with its citations.
+2. For each flagged claim, do exactly one of:
+   a) rewrite it so it says only what the cited source excerpt says, with correct [S#] tags; or
+   b) delete the sentence.
+3. NEVER add new facts, statistics, examples, anecdotes, quotes or URLs. Everything must come
+   from the provided source excerpts. If no source supports an example, omit it.
+4. Do NOT broaden a claim ("most", "all", "only", "always") unless the source says so.
+5. Cite only the exact IDs provided. Write citations as separate brackets: [S1][S2], never [S1,S2].
+6. Apply editor notes about structure, clarity or tone ONLY where they need no new facts.
+   Ignore any note that would require facts or examples not in the sources.
+7. Output ONLY the revised post. No commentary and no change log."""
+
+
+def _sources_for_revision(
+    sources: list[Source], flagged: list[FlaggedClaim]
+) -> list[Source]:
+    """Limit excerpts to sources the flagged claims cite (fewer tokens, less room to invent).
+
+    Falls back to all sources when any flagged claim has no citation.
+    """
+    if not flagged or any(not f.source_ids for f in flagged):
+        return sources
+    wanted = {sid for f in flagged for sid in f.source_ids}
+    subset = [s for s in sources if s.id in wanted]
+    return subset or sources
+
+
+def build_revision_messages(
+    *,
+    topic: str,
+    platform: str,
+    current_draft: str,
+    sources: list[Source],
+    flagged_claims: list[FlaggedClaim],
+    editor_notes: list[str],
+) -> list[BaseMessage]:
+    """Build the messages for a surgical revision. Pure: no LLM call, no I/O."""
+    platform = platform.lower().strip()
+    if platform not in {"linkedin", "medium"}:
+        raise ValueError(f"Unsupported platform: {platform}. Use 'linkedin' or 'medium'.")
+
+    flagged_block = "\n".join(
+        f"- [{f.claim_id}] {f.verdict}: \"{f.text}\""
+        f" (cited: {', '.join(f.source_ids) or 'none'})"
+        + (f" | why: {f.reason}" if f.reason else "")
+        for f in flagged_claims
+    ) or "- (none)"
+    notes_block = "\n".join(f"- {n}" for n in editor_notes) or "- (none)"
+    source_block = _build_source_reference(_sources_for_revision(sources, flagged_claims))
+    valid_ids = ", ".join(s.id for s in sources)
+
+    human_prompt = f"""Topic: {topic}
+Platform: {platform}
+
+CURRENT DRAFT:
+{current_draft}
+
+FLAGGED CLAIMS:
+{flagged_block}
+
+EDITOR NOTES:
+{notes_block}
+
+SOURCE EXCERPTS (the only allowed evidence):
+{source_block}
+
+Valid citation IDs: {valid_ids}
+
+Write the revised post now."""
+
+    return [SystemMessage(content=REVISION_SYSTEM_PROMPT), HumanMessage(content=human_prompt)]

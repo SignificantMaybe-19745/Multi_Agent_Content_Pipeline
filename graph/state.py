@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import operator
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, Field
+
+from graph.config import PipelineConfig
+from graph.metrics import NodeFailure, NodeMetric
+from graph.selection import RoundSnapshot
 
 
 class Platform(str, Enum):
@@ -54,11 +59,19 @@ class HistoryEvent(BaseModel):
     decision: str
     reason: str
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    supported_count: Optional[int] = None
+    unsupported_count: Optional[int] = None
+    contradicted_count: Optional[int] = None
+    editor_score: Optional[float] = None
+    score_improvement: Optional[float] = None
+    detail: Optional[str] = None
 
 
 class PipelineState(BaseModel):
     topic: str
     platform: Platform = Platform.linkedin
+
+    config: PipelineConfig = Field(default_factory=PipelineConfig)
 
     sources: list[Source] = Field(default_factory=list)
     research_brief: Optional[str] = None
@@ -67,19 +80,61 @@ class PipelineState(BaseModel):
     claims: list[Claim] = Field(default_factory=list)
     editor_feedback: Optional[EditorFeedback] = None
 
+    unsupported_rate: Optional[float] = None
+    contradicted_rate: Optional[float] = None
+    verification_error_claims: int = 0
+    uncited_sentence_count: int = 0
+
     round: int = 0
     max_rounds: int = 3
 
-    history: list[HistoryEvent] = Field(default_factory=list)
-    status: Literal["running", "complete", "failed"] = "running"
+    history: Annotated[list[HistoryEvent], operator.add] = Field(default_factory=list)
+    metrics: Annotated[list[NodeMetric], operator.add] = Field(default_factory=list)
+    warnings: Annotated[list[str], operator.add] = Field(default_factory=list)
+    failures: Annotated[list[NodeFailure], operator.add] = Field(default_factory=list)
+    editor_score_history: Annotated[list[float], operator.add] = Field(default_factory=list)
+    round_snapshots: Annotated[list[RoundSnapshot], operator.add] = Field(default_factory=list)
 
-    def log(self, node: str, decision: str, reason: str) -> None:
+    router_action: Optional[Literal["revise", "end"]] = None
+    router_reason: Optional[str] = None
+    selected_round: Optional[int] = None
+    last_round_draft: Optional[str] = None
+
+    status: Literal[
+        "running",
+        "complete",
+        "accepted",
+        "plateau",
+        "max_rounds_reached",
+        "failed",
+    ] = "running"
+
+    def log(
+        self,
+        node: str,
+        decision: str,
+        reason: str,
+        *,
+        supported_count: Optional[int] = None,
+        unsupported_count: Optional[int] = None,
+        contradicted_count: Optional[int] = None,
+        editor_score: Optional[float] = None,
+        score_improvement: Optional[float] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        """Append a history entry. Keyword args are optional for backward compatibility."""
         self.history.append(
             HistoryEvent(
                 round=self.round,
                 node=node,
                 decision=decision,
                 reason=reason,
+                supported_count=supported_count,
+                unsupported_count=unsupported_count,
+                contradicted_count=contradicted_count,
+                editor_score=editor_score,
+                score_improvement=score_improvement,
+                detail=detail,
             )
         )
 

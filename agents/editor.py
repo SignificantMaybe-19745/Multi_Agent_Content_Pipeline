@@ -296,9 +296,7 @@ Each score is an integer from 1 to 5.
 Rules:
 - Be specific and actionable.
 - Must_fix items should be high-impact quality blockers.
-- Suggestions should be optional improvements.
-- If factual statements lack source tags, flag that as citation discipline, not truthfulness.
-- Respect platform norms.
+- Do not request new examples, statistics or anecdotes. Only suggest changes achievable with the existing sources.
 """
 
     human_prompt = f"""Topic: {topic}

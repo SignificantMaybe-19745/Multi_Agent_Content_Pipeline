@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from langfuse.langchain import CallbackHandler
-
+from langchain_nvidia_ai_endpoints import ChatNVIDIA
 
 def require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
@@ -170,6 +170,28 @@ def get_llm_candidates(
             )
             for model in models
         ]
+
+
+    if provider == "nvidia":
+        api_key = require_env("NVIDIA_API_KEY")
+        raw_models = os.getenv("NVIDIA_MODELS", "").strip()
+    if raw_models:
+        models = [m.strip() for m in raw_models.split(",") if m.strip()]
+    else:
+        models = [
+            "mistralai/mistral-large-4-1t-a52b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "deepseek-ai/deepseek-v4.1-flash"
+        ]
+
+    return [
+        ChatNVIDIA(
+            model=model,
+            api_key=api_key,
+            temperature=temperature,
+        )
+        for model in models
+    ]
 
     raise ValueError(f"Unsupported provider: {provider}. Use groq or gemini.")
 
