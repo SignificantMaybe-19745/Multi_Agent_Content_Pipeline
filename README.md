@@ -52,6 +52,8 @@ Three of those are negative results. They are the point.
 
 A content generator whose factual claims are checked against retrieved sources before publication, wrapped in an evaluation harness that measures whether the checking actually helps.
 
+**Stack:** Python 3.12 · LangGraph · LangChain · Pydantic v2 · NVIDIA NIM (Nemotron, MiniMax) · Tavily · SQLite · Langfuse · Streamlit · pytest
+
 The interesting engineering is not the agent graph. It is the measurement: separating *citation discipline* from *verifiability*, freezing evidence so configurations are comparable, and hand-grading the verifier to find out when the instrument — not the writer — is wrong.
 
 **What it is not:** a truth oracle. It verifies that a claim is supported by the retrieved corpus. If a source is wrong, a grounded pipeline faithfully reproduces the error. One verified claim in this study asserts that relational databases stop scaling around one million rows, because a vendor blog says so. The system correctly marked it SUPPORTED.
@@ -99,6 +101,17 @@ flowchart TD
 | `finalize` | Selects the best round, not the last | 0 | Disqualifies empty and claim-less snapshots |
 
 Each node catches its own exceptions, records a `NodeMetric`, and returns a partial state update. A failure in any node short-circuits the graph to `finalize`, which still ships the best completed round.
+
+| Layer | Tooling |
+|---|---|
+| Orchestration | LangGraph `StateGraph` with conditional routing and parallel fan-out |
+| Models | NVIDIA NIM (generation and judging), Groq and Gemini as optional providers |
+| Retrieval | Tavily raw-page search, SQLite cache, stdlib BM25 passage ranking |
+| Validation | Pydantic v2 structured outputs and state schemas |
+| Observability | Langfuse traces, per-node token and latency metrics |
+| Analysis | pandas, SciPy-style exact tests, matplotlib figures |
+| Demo | Streamlit replay app over exported run JSON |
+| Quality | pytest (offline), ruff |
 
 ### Best-round selection
 
