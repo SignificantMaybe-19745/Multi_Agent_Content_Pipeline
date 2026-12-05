@@ -1,0 +1,4 @@
+# Dev topics: use these for prompt tuning only. Keep grid topics held out.
+How vector databases work
+Why AI agents need evaluation loops
+Why LLM hallucinations are an evaluation problem

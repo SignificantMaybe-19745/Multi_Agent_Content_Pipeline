@@ -157,10 +157,11 @@ def heuristic_feedback(
     if not diagnostics.has_takeaway:
         suggestions.append("End with a concrete takeaway, recommendation, or question.")
 
-    if diagnostics.citation_density_per_100_words < 0.8:
+    if diagnostics.uncited_factual_sentences > 0:
         scores["density"] -= 1
         must_fix.append(
-            "Add source tags to factual statements or remove unsupported factual claims."
+            f"{diagnostics.uncited_factual_sentences} factual sentence(s) have no source "
+            "citation. Add [S#] tags or remove those sentences."
         )
 
     if platform == "linkedin":
@@ -170,7 +171,9 @@ def heuristic_feedback(
 
         if diagnostics.word_count < 120:
             scores["density"] -= 1
-            must_fix.append("Add one concrete example, mechanism, or number to make the post substantive.")
+            must_fix.append(
+                "Post is thin. Expand using facts already present in the provided sources."
+            )
 
         if diagnostics.heading_count > 0:
             scores["tone_fit"] -= 1
@@ -296,7 +299,14 @@ Each score is an integer from 1 to 5.
 Rules:
 - Be specific and actionable.
 - Must_fix items should be high-impact quality blockers.
-- Do not request new examples, statistics or anecdotes. Only suggest changes achievable with the existing sources.
+- Suggestions should be optional improvements.
+- If factual statements lack source tags, flag that as citation discipline, not truthfulness.
+- Do not request new examples, statistics or anecdotes. Only suggest changes achievable
+  with the existing sources.
+- Citations are mandatory infrastructure, not clutter. NEVER ask to remove, trim,
+  consolidate or reduce [S#] citation tags. Every factual sentence must keep its
+  citation. If the prose feels dense, suggest shortening sentences instead.
+- Respect platform norms.
 """
 
     human_prompt = f"""Topic: {topic}

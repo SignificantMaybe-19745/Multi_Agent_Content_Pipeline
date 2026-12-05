@@ -10,7 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langfuse import get_client
 from pydantic import BaseModel
 
-from agents.llm import get_langfuse_handler, get_llm
+from agents.llm import get_langfuse_handler, get_llm, invoke_llm_with_fallback
 
 
 COST_PER_1M_TOKENS = {
@@ -79,7 +79,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Single-prompt baseline content generator")
     parser.add_argument("topic", type=str)
     parser.add_argument("--platform", choices=["linkedin", "medium"], default="linkedin")
-    parser.add_argument("--provider", choices=["gemini", "groq"], default=None)
+    parser.add_argument("--provider", choices=["gemini", "groq", "nvidia", "deepseek", "cheapllm"], default=None)
     parser.add_argument("--out", type=str, default="data/runs/baseline.jsonl")
     args = parser.parse_args()
 
@@ -90,9 +90,11 @@ def main() -> None:
     human_prompt = f"Topic: {args.topic}\nPlatform: {args.platform}\n\nWrite the post now."
 
     start = time.perf_counter()
-    response = llm.invoke(
-        [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=human_prompt)],
-        config={"callbacks": [langfuse_handler]},
+    response, model_used = invoke_llm_with_fallback(
+        messages=[SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=human_prompt)],
+        provider=provider,
+        temperature=0.7,
+        run_name=f"baseline.{args.platform}",
     )
     latency_seconds = time.perf_counter() - start
 
@@ -105,7 +107,7 @@ def main() -> None:
         post = str(response.content)
 
     prompt_tokens, completion_tokens, total_tokens = extract_usage(response)
-    model_name = str(getattr(llm, "model", None) or getattr(llm, "model_name", "unknown"))
+    model_name = model_used
 
     result = BaselineResult(
         topic=args.topic,

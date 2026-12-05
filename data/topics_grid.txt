@@ -1,0 +1,10 @@
+How idempotency keys prevent duplicate payments
+Why database connection pooling breaks under serverless load
+How backpressure works in streaming pipelines
+Why LLM inference batching improves GPU utilization
+How distributed tracing identifies latency bottlenecks
+Why cache invalidation strategies fail at scale
+How rate limiting algorithms differ in burst handling
+Why schema migrations require expand-and-contract
+How retrieval chunking strategy affects RAG accuracy
+Why observability needs structured logs over metrics alone

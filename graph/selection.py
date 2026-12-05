@@ -21,18 +21,32 @@ class RoundSnapshot(BaseModel):
     contradicted_count: int = 0
     uncited_count: int = 0
     editor_score: float | None = None
+    coverage: float | None = None
     claims: list[dict[str, Any]] = Field(default_factory=list)
     editor_feedback: dict[str, Any] | None = None
     unsupported_rate: float | None = None
     contradicted_rate: float | None = None
     verification_error_claims: int = 0
 
+def _snapshot_penalty(snapshot: RoundSnapshot) -> int:
+    """Degenerate snapshots must never outrank a real draft.
 
-def snapshot_rank(snapshot: RoundSnapshot) -> tuple[int, int, float, int]:
-    """Lower is better: fewest contradicted, then unsupported+uncited,
-    then highest editor score, then earliest round (cheaper, avoids drift)."""
+    2 = empty draft. 1 = fact-checker ran but produced no claims.
+    0 = usable. Config B (no fact-checker) has coverage=None and is not penalised.
+    """
+    if not snapshot.draft.strip():
+        return 2
+    if snapshot.coverage is not None and not snapshot.claims:
+        return 1
+    return 0
+
+
+def snapshot_rank(snapshot: RoundSnapshot) -> tuple[int, int, int, float, int]:
+    """Lower is better: validity first, then fewest contradicted, then
+    unsupported+uncited, then highest editor score, then earliest round."""
     score = snapshot.editor_score if snapshot.editor_score is not None else 0.0
     return (
+        _snapshot_penalty(snapshot),
         snapshot.contradicted_count,
         snapshot.unsupported_count + snapshot.uncited_count,
         -score,
@@ -45,3 +59,10 @@ def select_best_snapshot(snapshots: list[RoundSnapshot]) -> RoundSnapshot | None
     if not snapshots:
         return None
     return min(snapshots, key=snapshot_rank)
+
+def test_empty_draft_never_wins():
+    real = RoundSnapshot(round=1, draft="real content", unsupported_count=25,
+                         editor_score=3.75, coverage=1.0,
+                         claims=[{"id": "C1"}])
+    empty = RoundSnapshot(round=2, draft="", editor_score=1.0, coverage=1.0)
+    assert select_best_snapshot([real, empty]).round == 1

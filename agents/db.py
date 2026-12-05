@@ -6,6 +6,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from graph.config import SEARCH_CACHE_SCHEMA
 
 DB_PATH = Path(os.getenv("SQLITE_PATH", "data/cache/search.sqlite3"))
 
@@ -40,9 +41,30 @@ def init_db() -> None:
         conn.close()
 
 
-def cache_key(query: str, max_results: int) -> str:
+def cache_key(
+    query: str,
+    max_results: int,
+    *,
+    include_raw_content: bool = False,
+    schema_version: int = SEARCH_CACHE_SCHEMA,
+) -> str:
+    """Build the search cache key.
+
+    The raw-content setting and a schema version are part of the key, so entries
+    written before raw content existed can never be served to a caller that
+    expects it.
+
+    Args:
+        query: Search query text.
+        max_results: Requested result count.
+        include_raw_content: Whether raw page text was requested.
+        schema_version: Cache layout version; bump to invalidate old entries.
+
+    Returns:
+        A hex digest usable as the primary key.
+    """
     normalized = " ".join(query.lower().split())
-    payload = f"{normalized}:{max_results}"
+    payload = f"v{schema_version}:{normalized}:{max_results}:raw={int(include_raw_content)}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

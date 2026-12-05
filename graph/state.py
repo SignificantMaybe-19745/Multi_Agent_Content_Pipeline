@@ -18,10 +18,18 @@ class Platform(str, Enum):
 
 
 class Source(BaseModel):
+    """A research source.
+
+    excerpt is short display text. full_text is cleaned page text used for
+    evidence selection; it is excluded from dumps so it never reaches
+    data/runs/*.jsonl. Fixture writers must serialise it explicitly.
+    """
+
     id: str = Field(description="Stable source id like S1, S2, S3")
     url: str
     title: str
     excerpt: str
+    full_text: str = Field(default="", exclude=True)
 
 
 class Verdict(str, Enum):
@@ -37,6 +45,7 @@ class Claim(BaseModel):
     verdict: Optional[Verdict] = None
     reason: Optional[str] = None
     quote: Optional[str] = None
+    quote_verified: Optional[bool] = None
 
 
 class EditorScores(BaseModel):
@@ -82,7 +91,9 @@ class PipelineState(BaseModel):
 
     unsupported_rate: Optional[float] = None
     contradicted_rate: Optional[float] = None
+    fact_check_coverage: Optional[float] = None
     verification_error_claims: int = 0
+    quote_failures: int = 0
     uncited_sentence_count: int = 0
 
     round: int = 0

@@ -11,6 +11,16 @@ from agents.llm import invoke_llm_with_fallback, invoke_structured_with_fallback
 from agents.search import search_web
 from graph.state import Source
 
+from agents.evidence import build_evidence_block, is_near_duplicate, make_excerpt
+from graph.config import (
+    BRIEF_EVIDENCE_CHARS_PER_SOURCE,
+    BRIEF_EVIDENCE_TOTAL_CHARS,
+    PASSAGE_CHARS,
+    RAW_PAGE_CHARS_CAP,
+    SOURCE_EXCERPT_CHARS,
+    USE_TRAFILATURA_FALLBACK,
+)
+
 
 class QueryPlan(BaseModel):
     queries: list[str] = Field(default_factory=list)
@@ -165,8 +175,29 @@ Return JSON in exactly this format:
 def collect_sources(
     queries: list[str],
     max_sources: int = 10,
+    *,
+    raw_page_chars_cap: int = RAW_PAGE_CHARS_CAP,
+    use_trafilatura_fallback: bool = USE_TRAFILATURA_FALLBACK,
+    excerpt_chars: int = SOURCE_EXCERPT_CHARS,
 ) -> list[Source]:
+    """Collect deduplicated sources with full page text and a short excerpt.
+
+    Deduplicates by URL and by near-duplicate page text. The excerpt is cut at a
+    sentence boundary with no ellipsis; full_text carries the cleaned page text
+    for evidence selection.
+
+    Args:
+        queries: Search queries to run in order.
+        max_sources: Hard cap on returned sources.
+        raw_page_chars_cap: Maximum stored page text per source.
+        use_trafilatura_fallback: Enable optional page-fetch fallback.
+        excerpt_chars: Maximum excerpt length.
+
+    Returns:
+        Sources with stable ids S1..Sn in collection order.
+    """
     seen_urls: set[str] = set()
+    kept_texts: list[str] = []
     sources: list[Source] = []
 
     for query in queries:
@@ -174,61 +205,79 @@ def collect_sources(
             query=query,
             max_results=5,
             use_cache=True,
+            raw_chars_cap=raw_page_chars_cap,
+            use_trafilatura=use_trafilatura_fallback,
         )
 
         for item in search_result.get("results", []):
             url = str(item.get("url", "")).strip()
-
-            if not url:
+            if not url or not url.startswith(("http://", "https://")):
                 continue
-
-            if not url.startswith(("http://", "https://")):
-                continue
-
             if url in seen_urls:
                 continue
 
-            title = str(item.get("title", "")).strip() or url
-            content = str(item.get("content", "")).strip()
+            content = str(item.get("content", "") or "").strip()
+            full_text = str(item.get("raw_content", "") or "").strip()
 
-            excerpt = content.replace("\n", " ").strip()
+            if any(is_near_duplicate(full_text, kept) for kept in kept_texts):
+                seen_urls.add(url)
+                continue
 
-            if len(excerpt) > 1200:
-                excerpt = excerpt[:1197] + "..."
+            title = str(item.get("title", "") or "").strip() or url
+            excerpt = make_excerpt(full_text or content, excerpt_chars)
 
-            source = Source(
-                id=f"S{len(sources) + 1}",
-                url=url,
-                title=title,
-                excerpt=excerpt,
+            sources.append(
+                Source(
+                    id=f"S{len(sources) + 1}",
+                    url=url,
+                    title=title,
+                    excerpt=excerpt,
+                    full_text=full_text,
+                )
             )
-
-            sources.append(source)
             seen_urls.add(url)
+            kept_texts.append(full_text)
 
             if len(sources) >= max_sources:
                 return sources
 
     return sources
 
-
 def generate_research_brief(
     topic: str,
     sources: list[Source],
     provider: str | None = None,
+    *,
+    evidence_mode: str = "passages",
+    passage_chars: int = PASSAGE_CHARS,
+    evidence_chars_per_source: int = BRIEF_EVIDENCE_CHARS_PER_SOURCE,
+    evidence_total_chars: int = BRIEF_EVIDENCE_TOTAL_CHARS,
 ) -> str:
-    source_blocks = []
+    """Write a grounded research brief from topic-relevant passages.
 
-    for source in sources:
-        excerpt = source.excerpt[:800]
+    Args:
+        topic: Research topic; also the evidence ranking query.
+        sources: Collected sources.
+        provider: LLM provider override.
+        evidence_mode: "passages" or "excerpt".
+        passage_chars: Target passage length.
+        evidence_chars_per_source: Evidence budget per source.
+        evidence_total_chars: Total evidence budget.
 
-        block = f"""[{source.id}] {source.title}
-URL: {source.url}
-Excerpt: {excerpt}
-"""
-        source_blocks.append(block)
+    Returns:
+        The research brief text.
 
-    sources_text = "\n\n".join(source_blocks)
+    Raises:
+        RuntimeError: If the model returns an unusably short brief.
+    """
+    sources_text = build_evidence_block(
+        sources=sources,
+        query=topic,
+        per_source_chars=evidence_chars_per_source,
+        total_chars=evidence_total_chars,
+        mode=evidence_mode,
+        target_chars=passage_chars,
+    )
 
     system_prompt = """You are a rigorous research analyst.
 
@@ -280,7 +329,19 @@ def run_research(
     provider: str | None = None,
     max_queries: int = 5,
     max_sources: int = 10,
+    *,
+    evidence_mode: str = "passages",
+    passage_chars: int = PASSAGE_CHARS,
+    brief_evidence_chars_per_source: int = BRIEF_EVIDENCE_CHARS_PER_SOURCE,
+    brief_evidence_total_chars: int = BRIEF_EVIDENCE_TOTAL_CHARS,
+    raw_page_chars_cap: int = RAW_PAGE_CHARS_CAP,
+    use_trafilatura_fallback: bool = USE_TRAFILATURA_FALLBACK,
 ) -> ResearchOutput:
+    """Run query generation, source collection and brief writing.
+
+    All evidence budgets are keyword-only with defaults, so existing callers
+    keep working unchanged.
+    """
     queries = generate_search_queries(
         topic=topic,
         provider=provider,
@@ -290,6 +351,8 @@ def run_research(
     sources = collect_sources(
         queries=queries,
         max_sources=max_sources,
+        raw_page_chars_cap=raw_page_chars_cap,
+        use_trafilatura_fallback=use_trafilatura_fallback,
     )
 
     if len(sources) < 3:
@@ -301,6 +364,10 @@ def run_research(
         topic=topic,
         sources=sources,
         provider=provider,
+        evidence_mode=evidence_mode,
+        passage_chars=passage_chars,
+        evidence_chars_per_source=brief_evidence_chars_per_source,
+        evidence_total_chars=brief_evidence_total_chars,
     )
 
     return ResearchOutput(

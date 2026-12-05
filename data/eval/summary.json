@@ -1,0 +1,82 @@
+{
+  "A": {
+    "n": 9,
+    "corpus_mean": 0.6858,
+    "corpus_median": 0.6765,
+    "internal_mean": null,
+    "uncited_mean": 0,
+    "cited_fail_mean": 0,
+    "tokens_mean": 1300.2222,
+    "wall_mean": 45.5666,
+    "rounds_mean": 1,
+    "regressed": 0,
+    "truncated": 1
+  },
+  "B": {
+    "n": 10,
+    "corpus_mean": 0.7246,
+    "corpus_median": 0.7488,
+    "internal_mean": null,
+    "uncited_mean": 0,
+    "cited_fail_mean": 0,
+    "tokens_mean": 15306.5,
+    "wall_mean": 236.1975,
+    "rounds_mean": 1.9,
+    "regressed": 9,
+    "truncated": 0
+  },
+  "C": {
+    "n": 10,
+    "corpus_mean": 0.121,
+    "corpus_median": 0.0557,
+    "internal_mean": 0.1226,
+    "uncited_mean": 3.1,
+    "cited_fail_mean": 1.9,
+    "tokens_mean": 28185.1,
+    "wall_mean": 180.9286,
+    "rounds_mean": 2.7,
+    "regressed": 2,
+    "truncated": 0
+  },
+  "D": {
+    "n": 10,
+    "corpus_mean": 0.1995,
+    "corpus_median": 0.1047,
+    "internal_mean": 0.2794,
+    "uncited_mean": 6.6,
+    "cited_fail_mean": 4.3,
+    "tokens_mean": 21956.8,
+    "wall_mean": 148.0492,
+    "rounds_mean": 1,
+    "regressed": 0,
+    "truncated": 0
+  },
+  "E": {
+    "n": 10,
+    "corpus_mean": 0.2177,
+    "corpus_median": 0.226,
+    "internal_mean": 0.3175,
+    "uncited_mean": 7.5,
+    "cited_fail_mean": 5.3,
+    "tokens_mean": 31784.5,
+    "wall_mean": 236.9125,
+    "rounds_mean": 2,
+    "regressed": 5,
+    "truncated": 0,
+    "revision_delta_mean": -1
+  },
+  "F": {
+    "n": 10,
+    "corpus_mean": 0.1893,
+    "corpus_median": 0.1704,
+    "internal_mean": 0.2718,
+    "uncited_mean": 6.1,
+    "cited_fail_mean": 4,
+    "tokens_mean": 38720.2,
+    "wall_mean": 243.2682,
+    "rounds_mean": 3,
+    "regressed": 7,
+    "truncated": 0,
+    "revision_delta_mean": -2
+  }
+}

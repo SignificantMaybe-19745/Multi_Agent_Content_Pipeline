@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from graph.state import (
     Platform,
     Source,
 )
+from graph.fixtures import fixture_path_for
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,9 @@ class PipelineRunResult(BaseModel):
     editor_feedback: EditorFeedback | None
     unsupported_rate: float | None
     contradicted_rate: float | None
+    fact_check_coverage: float | None
     verification_error_claims: int
+    quote_failures: int = 0
     uncited_sentence_count: int
     history: list[HistoryEvent]
     round_snapshots: list[RoundSnapshot]
@@ -76,16 +80,37 @@ def parse_args() -> argparse.Namespace:
         choices=[platform.value for platform in Platform],
         default=DEFAULT_PLATFORM,
     )
+    parser.add_argument("--evidence-mode", choices=["passages", "excerpt"], default=None)
     parser.add_argument("--config", choices=list(PRESET_NAMES), default=DEFAULT_CONFIG)
-    parser.add_argument("--provider", choices=["groq", "gemini"], default=None)
+    parser.add_argument("--provider", choices=["groq", "gemini","nvidia","cheapllm"], default=None)
     parser.add_argument("--out", default=DEFAULT_OUT)
+    parser.add_argument("--fixture", default=None, help="Path to a frozen topic fixture")
+    parser.add_argument(
+        "--fixture-dir",
+        default=None,
+        help="Directory to resolve <slug>.json by topic; used only if --fixture is absent",
+    )
     return parser.parse_args()
 
 
 def _build_config(args: argparse.Namespace) -> PipelineConfig:
+    """Resolve the named preset with provider and fixture overrides."""
     overrides: dict[str, Any] = {}
     if args.provider:
         overrides["provider"] = args.provider
+
+    fixture_path: str | None = args.fixture
+    if fixture_path is None and args.fixture_dir:
+        candidate = fixture_path_for(args.fixture_dir, args.topic)
+        if candidate.exists():
+            fixture_path = str(candidate)
+        else:
+            logger.info("No fixture at %s; running live research", candidate)
+
+    overrides["fixture_path"] = fixture_path
+
+    if args.evidence_mode:
+        overrides["evidence_mode"] = args.evidence_mode
     return get_config(args.config, **overrides)
 
 
@@ -192,6 +217,8 @@ def _print_claims(result: PipelineRunResult) -> None:
     print(
         f"\nunsupported_rate={result.unsupported_rate} "
         f"contradicted_rate={result.contradicted_rate} "
+        f"coverage={result.fact_check_coverage} "
+        f"quote_failures={result.quote_failures} "
         f"verification_error_claims={result.verification_error_claims} "
         f"uncited_sentences={result.uncited_sentence_count}"
     )
@@ -221,7 +248,7 @@ def _print_history(result: PipelineRunResult) -> None:
             print(
                 f"round={snap.round} contradicted={snap.contradicted_count} "
                 f"unsupported={snap.unsupported_count} uncited={snap.uncited_count} "
-                f"score={snap.editor_score}{marker}"
+                f"score={snap.editor_score}{marker} coverage={snap.coverage}{marker}"
             )
 
     if result.warnings:
@@ -244,6 +271,7 @@ def _print_metrics(result: PipelineRunResult) -> None:
     print("METRICS SUMMARY")
     print(SEPARATOR)
     print(f"config:             {result.config.config_name}")
+    print(f"fixture:            {result.config.fixture_path or 'live research'}")
     print(f"status:             {result.status}")
     print(f"router_reason:      {result.router_reason}")
     print(f"rounds_used:        {result.rounds_used}")
@@ -277,6 +305,16 @@ def print_result(result: PipelineRunResult) -> None:
 def append_jsonl(path: str, result: PipelineRunResult) -> None:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        existing = out_path.read_text(encoding="utf-8").splitlines()
+        if existing:
+            last = json.loads(existing[-1])
+            prior_mode = last.get("config", {}).get("evidence_mode")
+            if prior_mode and prior_mode != result.config.evidence_mode:
+                logger.warning(
+                    "appending %s mode to %s which last held %s mode",
+                    result.config.evidence_mode, path, prior_mode,
+                )
     with open(out_path, "a", encoding="utf-8") as handle:
         handle.write(result.model_dump_json() + "\n")
 
@@ -324,7 +362,9 @@ def main() -> None:
         editor_feedback=final_state.editor_feedback,
         unsupported_rate=final_state.unsupported_rate,
         contradicted_rate=final_state.contradicted_rate,
+        fact_check_coverage=final_state.fact_check_coverage,
         verification_error_claims=final_state.verification_error_claims,
+        quote_failures=final_state.quote_failures,
         uncited_sentence_count=final_state.uncited_sentence_count,
         history=final_state.history,
         round_snapshots=final_state.round_snapshots,

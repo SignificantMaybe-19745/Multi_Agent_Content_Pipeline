@@ -1,14 +1,23 @@
 from __future__ import annotations
 
-import re
-from typing import Any, Literal
+from typing import Literal
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from agents.citations import extract_cited_ids
 from agents.llm import invoke_llm_with_fallback
 from graph.state import Source
-
+from typing import Final
+from agents.evidence import EvidenceMode, build_evidence_block
+from graph.config import (
+    EVIDENCE_JOIN,
+    MAX_FLAGGED_CLAIMS_IN_PROMPT,
+    PASSAGE_CHARS,
+    REVISION_EVIDENCE_TOTAL_CHARS,
+    WRITER_EVIDENCE_CHARS_PER_SOURCE,
+    WRITER_EVIDENCE_TOTAL_CHARS,
+)
 
 class WriterInput(BaseModel):
     topic: str
@@ -22,7 +31,6 @@ class WriterOutput(BaseModel):
     platform: str
     draft: str
     source_ids_used: list[str]
-
 
 LINKEDIN_SYSTEM_PROMPT = """You are an elite LinkedIn ghostwriter for technical leaders.
 
@@ -54,86 +62,69 @@ STRICT RULES:
 3. NEVER invent facts, statistics, quotes, or URLs.
 4. EVERY factual statement MUST include at least one source citation.
 5. No filler. No vague generalizations.
-6. Use clear section structure with headers if appropriate.
+6. Use AT MOST 5 section headings. Prefer fewer, denser sections over many thin ones.
 7. Explain concepts concretely with examples from sources.
 8. Maintain analytical depth, not surface-level summary.
 9. Cite multiple sources when they reinforce each other.
 10. If sources conflict, acknowledge the disagreement explicitly.
 11. Write citations as separate brackets like [S1][S2], never [S1,S2].
+12. Every content sentence MUST end with a citation like [S1]. Bullets and table
+    cells inherit the citation of their section's introductory sentence.
 
 If the sources do not support a claim, DO NOT make it.
 """
 
-_CITATION_GROUP = re.compile(r"\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
-_SOURCE_ID = re.compile(r"S\d+")
-# Split on sentence-ending punctuation, but not when a citation like "[S1]" follows.
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?!\[\s*S\d)")
 
-
-def _build_source_reference(sources: list[Source]) -> str:
-    lines = []
-    for s in sources:
-        excerpt = s.excerpt[:600].replace("\n", " ").strip()
-        lines.append(f"[{s.id}] {s.title}\nURL: {s.url}\nExcerpt: {excerpt}")
-    return "\n\n".join(lines)
-
-
-def _extract_cited_ids(draft: str) -> list[str]:
-    """Return unique source IDs in order of first appearance.
-
-    Handles [S1], [S1][S2], [S1,S2] and [S1, S2].
-    """
-    seen: set[str] = set()
-    result: list[str] = []
-    for group in _CITATION_GROUP.findall(draft):
-        for sid in _SOURCE_ID.findall(group):
-            if sid not in seen:
-                seen.add(sid)
-                result.append(sid)
-    return result
+def _build_source_reference(
+    sources: list[Source],
+    query: str = "",
+    per_source_chars: int = WRITER_EVIDENCE_CHARS_PER_SOURCE,
+    total_chars: int = WRITER_EVIDENCE_TOTAL_CHARS,
+    mode: EvidenceMode = "passages",
+    passage_chars: int = PASSAGE_CHARS,
+) -> str:
+    """Render the writer's source block from query-relevant evidence."""
+    return build_evidence_block(
+        sources=sources,
+        query=query,
+        per_source_chars=per_source_chars,
+        total_chars=total_chars,
+        mode=mode,
+        target_chars=passage_chars,
+    )
 
 
 def _validate_citations(draft: str, valid_ids: set[str]) -> list[str]:
-    cited = _extract_cited_ids(draft)
+    cited = extract_cited_ids(draft)
     return [c for c in cited if c not in valid_ids]
-
-
-def _split_sentences(text: str) -> list[str]:
-    sentences: list[str] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if line:
-            sentences.extend(p.strip() for p in _SENTENCE_SPLIT.split(line) if p.strip())
-    return sentences
-
-
-def find_uncited_sentences(draft: str, min_words: int = 6) -> list[str]:
-    """Return sentences that look like factual claims but carry no [S#] citation.
-
-    Zero-token guard against invented examples. Heuristic: questions, short
-    fragments, headings, table rows and "Takeaway" lines are ignored.
-    """
-    flagged: list[str] = []
-    for sentence in _split_sentences(draft):
-        if len(sentence.split()) < min_words:
-            continue
-        if sentence.endswith("?"):
-            continue
-        stripped = sentence.lstrip()
-        if stripped.startswith("#") or stripped.startswith("|"):
-            continue
-        if stripped.lstrip("*_#> ").lower().startswith("takeaway"):
-            continue
-        if _CITATION_GROUP.search(sentence):
-            continue
-        flagged.append(sentence)
-    return flagged
 
 
 def write_draft(
     writer_input: WriterInput,
     provider: str | None = None,
+    *,
+    evidence_mode: EvidenceMode = "passages",
+    passage_chars: int = PASSAGE_CHARS,
+    evidence_chars_per_source: int = WRITER_EVIDENCE_CHARS_PER_SOURCE,
+    evidence_total_chars: int = WRITER_EVIDENCE_TOTAL_CHARS,
 ) -> WriterOutput:
+    """Write an initial grounded draft from topic-relevant evidence.
+
+    Args:
+        writer_input: Topic, platform, brief and sources.
+        provider: LLM provider override.
+        evidence_mode: "passages" or "excerpt" (legacy A/B).
+        passage_chars: Target passage length.
+        evidence_chars_per_source: Evidence budget per source.
+        evidence_total_chars: Total evidence budget.
+
+    Returns:
+        The draft and the source ids it cited.
+
+    Raises:
+        ValueError: On an unsupported platform.
+        RuntimeError: On invalid or zero citations.
+    """
     platform = writer_input.platform.lower().strip()
 
     if platform == "linkedin":
@@ -143,7 +134,14 @@ def write_draft(
     else:
         raise ValueError(f"Unsupported platform: {platform}. Use 'linkedin' or 'medium'.")
 
-    source_reference = _build_source_reference(writer_input.sources)
+    source_reference = _build_source_reference(
+        sources=writer_input.sources,
+        query=writer_input.topic,
+        per_source_chars=evidence_chars_per_source,
+        total_chars=evidence_total_chars,
+        mode=evidence_mode,
+        passage_chars=passage_chars,
+    )
     valid_ids = {s.id for s in writer_input.sources}
 
     human_prompt = f"""Topic: {writer_input.topic}
@@ -163,7 +161,7 @@ Write the draft now. Remember: every factual statement needs a citation like [S1
         HumanMessage(content=human_prompt),
     ]
 
-    response, model_name = invoke_llm_with_fallback(
+    response, _model_name = invoke_llm_with_fallback(
         messages=messages,
         provider=provider,
         temperature=0.3,
@@ -180,7 +178,7 @@ Write the draft now. Remember: every factual statement needs a citation like [S1
             f"Valid IDs: {sorted(valid_ids)}"
         )
 
-    cited_ids = _extract_cited_ids(draft)
+    cited_ids = extract_cited_ids(draft)
 
     if len(cited_ids) == 0:
         raise RuntimeError("Writer produced a draft with ZERO citations. This violates the hard rule.")
@@ -191,7 +189,6 @@ Write the draft now. Remember: every factual statement needs a citation like [S1
         draft=draft,
         source_ids_used=cited_ids,
     )
-
 
 class FlaggedClaim(BaseModel):
     """One problem the writer must fix during revision."""
@@ -218,7 +215,13 @@ STRICT RULES:
 5. Cite only the exact IDs provided. Write citations as separate brackets: [S1][S2], never [S1,S2].
 6. Apply editor notes about structure, clarity or tone ONLY where they need no new facts.
    Ignore any note that would require facts or examples not in the sources.
-7. Output ONLY the revised post. No commentary and no change log."""
+7. Output ONLY the revised post. No commentary and no change log.
+8. Only the listed issues are shown; others may exist. Fix the listed ones and
+   leave every other sentence exactly as written.
+9. Do NOT make the draft longer. Replace or delete flagged sentences. Do not add
+   new sentences, sections, tables, lists or examples. Total word count must not
+   increase.
+"""
 
 
 def _sources_for_revision(
@@ -234,6 +237,50 @@ def _sources_for_revision(
     subset = [s for s in sources if s.id in wanted]
     return subset or sources
 
+def _revision_evidence(
+    sources: list[Source],
+    flagged: list[FlaggedClaim],
+    topic: str,
+    per_source_chars: int,
+    total_chars: int,
+    mode: EvidenceMode,
+    passage_chars: int,
+) -> str:
+    """Build revision evidence, ranking each source by the claims that cite it.
+
+    A source cited by no flagged claim falls back to the topic as its query.
+    Budget enforcement is delegated to build_evidence_block per source.
+    """
+    queries: dict[str, str] = {}
+    for claim in flagged:
+        for source_id in claim.source_ids:
+            existing = queries.get(source_id, "")
+            queries[source_id] = f"{existing} {claim.text}".strip()
+
+    blocks: list[str] = []
+    used = 0
+
+    for source in sources:
+        remaining = total_chars - used
+        if remaining <= 0:
+            break
+
+        block = build_evidence_block(
+            sources=[source],
+            query=queries.get(source.id, topic),
+            per_source_chars=per_source_chars,
+            total_chars=remaining,
+            mode=mode,
+            target_chars=passage_chars,
+        )
+        if not block:
+            continue
+
+        blocks.append(block)
+        used += len(block) + len(EVIDENCE_JOIN)
+
+    return EVIDENCE_JOIN.join(blocks)
+
 
 def build_revision_messages(
     *,
@@ -243,20 +290,62 @@ def build_revision_messages(
     sources: list[Source],
     flagged_claims: list[FlaggedClaim],
     editor_notes: list[str],
+    evidence_mode: EvidenceMode = "passages",
+    passage_chars: int = PASSAGE_CHARS,
+    evidence_chars_per_source: int = WRITER_EVIDENCE_CHARS_PER_SOURCE,
+    evidence_total_chars: int = REVISION_EVIDENCE_TOTAL_CHARS,
+    max_flagged: int = MAX_FLAGGED_CLAIMS_IN_PROMPT,
+    forbid_expansion: bool = True,
 ) -> list[BaseMessage]:
-    """Build the messages for a surgical revision. Pure: no LLM call, no I/O."""
+    """Build messages for a surgical revision. Pure: no LLM call, no I/O.
+
+    Only the first max_flagged claims are shown, to keep the prompt inside the
+    provider's token budget. Evidence for each cited source is ranked by the
+    text of the claims citing it.
+
+    Args:
+        topic: Content topic.
+        platform: "linkedin" or "medium".
+        current_draft: Draft to revise.
+        sources: All available sources.
+        flagged_claims: Problems to fix, worst first.
+        editor_notes: Editor must_fix and suggestions.
+        evidence_mode: "passages" or "excerpt".
+        passage_chars: Target passage length.
+        evidence_chars_per_source: Evidence budget per source.
+        evidence_total_chars: Total evidence budget.
+        max_flagged: Maximum flagged claims included in the prompt.
+
+    Returns:
+        System and human messages.
+
+    Raises:
+        ValueError: On an unsupported platform.
+    """
     platform = platform.lower().strip()
     if platform not in {"linkedin", "medium"}:
         raise ValueError(f"Unsupported platform: {platform}. Use 'linkedin' or 'medium'.")
+
+    shown = flagged_claims[:max_flagged]
 
     flagged_block = "\n".join(
         f"- [{f.claim_id}] {f.verdict}: \"{f.text}\""
         f" (cited: {', '.join(f.source_ids) or 'none'})"
         + (f" | why: {f.reason}" if f.reason else "")
-        for f in flagged_claims
+        for f in shown
     ) or "- (none)"
     notes_block = "\n".join(f"- {n}" for n in editor_notes) or "- (none)"
-    source_block = _build_source_reference(_sources_for_revision(sources, flagged_claims))
+
+    revision_sources = _sources_for_revision(sources, shown)
+    source_block = _revision_evidence(
+        sources=revision_sources,
+        flagged=shown,
+        topic=topic,
+        per_source_chars=evidence_chars_per_source,
+        total_chars=evidence_total_chars,
+        mode=evidence_mode,
+        passage_chars=passage_chars,
+    )
     valid_ids = ", ".join(s.id for s in sources)
 
     human_prompt = f"""Topic: {topic}
@@ -271,11 +360,20 @@ FLAGGED CLAIMS:
 EDITOR NOTES:
 {notes_block}
 
-SOURCE EXCERPTS (the only allowed evidence):
+SOURCE EVIDENCE (the only allowed evidence):
 {source_block}
 
 Valid citation IDs: {valid_ids}
 
 Write the revised post now."""
 
-    return [SystemMessage(content=REVISION_SYSTEM_PROMPT), HumanMessage(content=human_prompt)]
+    system_prompt = REVISION_SYSTEM_PROMPT
+    if not forbid_expansion:
+        system_prompt = system_prompt.replace(
+            "9. Do NOT make the draft longer. Replace or delete flagged sentences. Do not add\n"
+            "   new sentences, sections, tables, lists or examples. Total word count must not\n"
+            "   increase.",
+            "9. Improve the draft where the notes ask for it.",
+        )
+
+    return [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]

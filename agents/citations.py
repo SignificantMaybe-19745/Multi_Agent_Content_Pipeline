@@ -10,7 +10,11 @@ CITATION_GROUP: Final[re.Pattern[str]] = re.compile(
 )
 _SOURCE_ID: Final[re.Pattern[str]] = re.compile(r"S\d+")
 # Split after . ! ? unless a citation like "[S1]" follows immediately.
-_SENTENCE_SPLIT: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+(?!\[\s*S\d)")
+# Split after . ! ? only when the next token starts a new sentence. The uppercase
+# requirement prevents splitting on "vs.", "e.g.", "i.e.", "Dr." and initials.
+_SENTENCE_SPLIT: Final[re.Pattern[str]] = re.compile(
+    r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])(?!\[\s*S\d)"
+)
 _EMPHASIS: Final[re.Pattern[str]] = re.compile(r"\*+")
 _LIST_MARKER: Final[re.Pattern[str]] = re.compile(r"^\s*(?:[-•>]|\d+[.)])\s+")
 _SPACE_BEFORE_PUNCT: Final[re.Pattern[str]] = re.compile(r"\s+([.,;:!?])")
@@ -40,33 +44,79 @@ def strip_citations(text: str) -> str:
     return _SPACE_BEFORE_PUNCT.sub(r"\1", text)
 
 
-def split_sentences(text: str) -> list[str]:
-    """Split a draft into sentences, dropping headers, tables, emphasis and list markers."""
+_DISCOURSE_MARKERS: Final[tuple[str, ...]] = (
+    "in other words", "consequently", "thus", "therefore", "this article",
+    "this section", "below we", "above we", "note that", "as shown",
+    "in summary", "to put it", "in short", "overall,",
+)
+
+RECOMMENDATION_MARKERS: Final[tuple[str, ...]] = (
+    "must be",
+    "should be",
+    "we must",
+    "we should",
+    "needs to be",
+    "it is essential",
+    "is insufficient",
+    "arguably",
+    "in my view",
+    "i argue",
+)
+
+
+def looks_like_recommendation(sentence: str) -> bool:
+    """True for narrow modal/stance constructions, not for factual statements.
+
+    Deliberately conservative: a false positive here hides an invented fact.
+    """
+    lowered = sentence.lower()
+    return any(marker in lowered for marker in RECOMMENDATION_MARKERS)
+
+def split_sentences(text: str, include_bullets: bool = True) -> list[str]:
     sentences: list[str] = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or line.startswith("|"):
             continue
+        if bool(_LIST_MARKER.match(line)) and not include_bullets:
+            continue
         line = _LIST_MARKER.sub("", _EMPHASIS.sub("", line)).strip()
         sentences.extend(part.strip() for part in _SENTENCE_SPLIT.split(line) if part.strip())
     return sentences
 
-
-def is_checkable_uncited(sentence: str, min_words: int = MIN_CHECKABLE_WORDS) -> bool:
+def is_checkable_uncited(
+    sentence: str,
+    min_words: int = MIN_CHECKABLE_WORDS,
+    skip_recommendations: bool = False,
+) -> bool:
     """Heuristic: does an uncited sentence look like a factual claim?
 
-    Questions, short fragments and "Takeaway" lines are not checkable.
+    Questions, short fragments, discourse connectives, bylines and takeaway
+    lines are not checkable. Recommendations are only skipped when explicitly
+    requested, because skipping them can conceal invented facts.
     """
     if len(sentence.split()) < min_words or sentence.endswith("?"):
         return False
-    return not sentence.lower().startswith("takeaway")
-
+    lowered = sentence.lower().lstrip()
+    if lowered.startswith("takeaway"):
+        return False
+    if lowered.startswith(("by ", "written by ", "author:")):
+        return False
+    if any(lowered.startswith(marker) for marker in _DISCOURSE_MARKERS):
+        return False
+    if skip_recommendations and looks_like_recommendation(sentence):
+        return False
+    return True
 
 def find_uncited_sentences(draft: str, min_words: int = MIN_CHECKABLE_WORDS) -> list[str]:
-    """Return factual-looking sentences that carry no [S#] citation."""
+    """Return factual-looking sentences that carry no [S#] citation.
+
+    Bullets are excluded here: they inherit their section's citation and are
+    still verified by extract_claims_by_sentence, which keeps include_bullets=True.
+    """
     return [
         sentence
-        for sentence in split_sentences(draft)
+        for sentence in split_sentences(draft, include_bullets=False)
         if not CITATION_GROUP.search(sentence)
         and is_checkable_uncited(sentence, min_words)
     ]

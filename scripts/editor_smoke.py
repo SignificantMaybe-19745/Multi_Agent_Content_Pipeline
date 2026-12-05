@@ -57,7 +57,7 @@ def print_review(review: EditorReview) -> None:
     print(f"  max_paragraph_words:         {review.diagnostics.max_paragraph_words}")
     print(f"  overlong_paragraph_count:    {review.diagnostics.overlong_paragraph_count}")
     print(f"  citation_count:              {review.diagnostics.citation_count}")
-    print(f"  citation_density_per_100:    {review.diagnostics.citation_density_per_100_words}")
+    print(f"  uncited_factual_sentences:   {review.diagnostics.uncited_factual_sentences}")
     print(f"  heading_count:               {review.diagnostics.heading_count}")
     print(f"  bullet_count:                {review.diagnostics.bullet_count}")
     print(f"  table_line_count:            {review.diagnostics.table_line_count}")

@@ -14,21 +14,19 @@ from typing import Any, Final
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from agents.citations import extract_cited_ids, find_uncited_sentences
 from agents.editor import run_editor
-from agents.fact_checker import run_fact_check
-from agents.llm import get_langfuse_handler, get_llm
+from agents.fact_checker import is_verification_error, run_fact_check
+from agents.llm import invoke_llm_with_fallback
 from agents.researcher import run_research
 from agents.writer import (
     FlaggedClaim,
     WriterInput,
-    _extract_cited_ids,
     build_revision_messages,
-    find_uncited_sentences,
     write_draft,
 )
 from graph.config import PipelineConfig
 from graph.metrics import (
-    USAGE_HOOK_AVAILABLE,
     NodeFailure,
     UsageCollectorCallback,
     build_node_metric,
@@ -42,8 +40,11 @@ from graph.router import (
 )
 from graph.selection import RoundSnapshot, select_best_snapshot
 from graph.state import Claim, EditorFeedback, HistoryEvent, PipelineState, Verdict
+from graph.fixtures import load_fixture, slugify
+from graph.metrics import NodeMetric
 
 logger = logging.getLogger(__name__)
+
 
 RESEARCHER_NODE: Final[str] = "researcher"
 WRITER_NODE: Final[str] = "writer"
@@ -60,11 +61,8 @@ UNGROUNDED_TEMPERATURE: Final[float] = 0.4
 
 MIN_EXPECTED_SOURCES: Final[int] = 3
 TRUNCATION_MIN_KEEP_RATIO: Final[float] = 0.5
-
-VERIFICATION_ERROR_PREFIXES: Final[tuple[str, ...]] = (
-    "Verification failed:",
-    "Verifier did not return",
-)
+MIN_FACT_CHECK_COVERAGE: Final[float] = 0.8
+RESEARCHER_ORIGIN_NODE: Final[str] = "researcher_origin"
 
 UNGROUNDED_LINKEDIN_PROMPT: Final[str] = """You are a senior LinkedIn ghostwriter.
 
@@ -109,10 +107,16 @@ def _resolve_provider(config: PipelineConfig) -> str:
 
 
 def _model_hint(provider: str) -> str:
-    if provider == "groq":
-        return os.getenv("GROQ_MODEL", UNKNOWN_MODEL).strip() or UNKNOWN_MODEL
-    if provider == "gemini":
-        return os.getenv("GEMINI_MODEL", UNKNOWN_MODEL).strip() or UNKNOWN_MODEL
+    env_by_provider = {
+        "groq": "GROQ_MODEL",
+        "gemini": "GEMINI_MODEL",
+        "nvidia": "NVIDIA_MODEL",
+        "deepseek": "DEEPSEEK_MODEL",
+        "cheapllm": "CHEAPLLM_MODEL",
+    }
+    env_var = env_by_provider.get(provider)
+    if env_var:
+        return os.getenv(env_var, UNKNOWN_MODEL).strip() or UNKNOWN_MODEL
     return UNKNOWN_MODEL
 
 
@@ -145,7 +149,7 @@ def _response_text(response: Any) -> str:
 
 def _invalid_citations(draft: str, sources: list[Any]) -> list[str]:
     valid = {source.id for source in sources}
-    return [sid for sid in _extract_cited_ids(draft) if sid not in valid]
+    return [sid for sid in extract_cited_ids(draft) if sid not in valid]
 
 
 def _enforce_draft_cap(draft: str, max_chars: int) -> tuple[str, bool]:
@@ -171,18 +175,28 @@ def _claim_from_fact_checked(claim: Any) -> Claim:
 
 
 def _count_verification_errors(claims: list[Claim]) -> int:
-    count = 0
-    for claim in claims:
-        reason = claim.reason or ""
-        if any(reason.startswith(prefix) for prefix in VERIFICATION_ERROR_PREFIXES):
-            count += 1
-    return count
+    """Count claims whose reason records a verification infrastructure error."""
+    return sum(1 for claim in claims if is_verification_error(claim.reason))
+
+
+_EXPANSION_MARKERS: Final[tuple[str, ...]] = (
+    "add ", "include ", "expand", "insert", "introduce",
+    "additional", "more detail", "elaborate", "consider a brief",
+)
 
 
 def _editor_notes(state: PipelineState) -> list[str]:
+    """Editor notes for revision, excluding requests to add content.
+
+    Expansion requests conflict with grounding: new prose arrives uncited, so
+    fixing N claims while adding N+M sentences makes the draft worse.
+    """
     if state.editor_feedback is None:
         return []
-    return list(state.editor_feedback.must_fix) + list(state.editor_feedback.suggestions)
+    notes = list(state.editor_feedback.must_fix) + list(state.editor_feedback.suggestions)
+    if not state.sources:
+        return notes
+    return [n for n in notes if not any(m in n.lower() for m in _EXPANSION_MARKERS)]
 
 
 def _flagged_claims(state: PipelineState) -> list[FlaggedClaim]:
@@ -236,13 +250,6 @@ def _format_feedback(state: PipelineState) -> str:
     return "\n\n".join(sections) if sections else "No specific feedback available."
 
 
-def _direct_callbacks(handler: Any, collector: UsageCollectorCallback) -> list[Any]:
-    callbacks: list[Any] = [handler]
-    if not USAGE_HOOK_AVAILABLE:
-        callbacks.append(collector)
-    return callbacks
-
-
 def _invoke_direct(
     state: PipelineState,
     config: PipelineConfig,
@@ -251,14 +258,16 @@ def _invoke_direct(
     temperature: float,
     collector: UsageCollectorCallback,
 ) -> str:
-    llm = get_llm(provider=config.provider, temperature=temperature)
-    handler = get_langfuse_handler()
-    response = llm.invoke(
-        messages,
-        config={
-            "callbacks": _direct_callbacks(handler, collector),
-            "run_name": run_name,
-        },
+    """Direct writer call, using the same resilience path as every other agent.
+
+    Token capture happens via the ContextVar hook inside usage_scope(), so the
+    collector argument is kept for call-site compatibility only.
+    """
+    response, _model = invoke_llm_with_fallback(
+        messages=messages,
+        provider=config.provider,
+        temperature=temperature,
+        run_name=run_name,
     )
     return _response_text(response)
 
@@ -313,6 +322,7 @@ def _round_snapshot(state: PipelineState) -> RoundSnapshot:
         contradicted_count=contradicted,
         uncited_count=state.uncited_sentence_count,
         editor_score=current_editor_score(state),
+        coverage=state.fact_check_coverage,
         claims=[claim.model_dump(mode="json") for claim in state.claims],
         editor_feedback=(
             state.editor_feedback.model_dump(mode="json") if state.editor_feedback else None
@@ -322,9 +332,75 @@ def _round_snapshot(state: PipelineState) -> RoundSnapshot:
         verification_error_claims=state.verification_error_claims,
     )
 
+def _research_from_fixture(
+    state: PipelineState,
+    config: PipelineConfig,
+    provider: str,
+    start: float,
+) -> dict[str, Any]:
+    """Load frozen evidence. No search calls, no LLM calls.
+
+    Records two metrics: the cheap local load under 'researcher', and the
+    fixture's original research cost under 'researcher_origin' so cost
+    comparisons stay consistent across configs.
+    """
+    fixture = load_fixture(config.fixture_path or "")
+
+    if slugify(fixture.topic) != slugify(state.topic):
+        raise ValueError(
+            f"Fixture topic {fixture.topic!r} does not match run topic {state.topic!r}."
+        )
+
+    load_metric = build_node_metric(
+        agent=RESEARCHER_NODE,
+        round_number=state.round,
+        latency_seconds=time.perf_counter() - start,
+        provider=provider,
+        collector=None,
+        model_hint=None,
+        expects_llm=False,
+    )
+
+    meta = fixture.metadata
+    origin_metric = NodeMetric(
+        agent=RESEARCHER_ORIGIN_NODE,
+        round=0,
+        prompt_tokens=meta.research_prompt_tokens,
+        completion_tokens=meta.research_completion_tokens,
+        total_tokens=meta.research_total_tokens,
+        latency_seconds=meta.research_latency_seconds,
+        provider=meta.provider,
+        model=meta.model,
+        models_seen=[meta.model] if meta.model != "unknown" else [],
+        llm_calls=0,
+        tokens_available=meta.research_total_tokens is not None,
+        expects_llm=False,
+    )
+
+    logger.info(
+        "researcher loaded fixture %s (%d sources, 0 search calls, 0 LLM calls)",
+        config.fixture_path,
+        len(fixture.sources),
+    )
+
+    return {
+        "sources": fixture.sources,
+        "research_brief": fixture.research_brief,
+        "metrics": [load_metric, origin_metric],
+        "warnings": [f"researcher used fixture {config.fixture_path}"],
+        "history": [
+            HistoryEvent(
+                round=state.round,
+                node=RESEARCHER_NODE,
+                decision="fixture_loaded",
+                reason="frozen_evidence",
+                detail=f"{len(fixture.sources)} sources from {config.fixture_path}",
+            )
+        ],
+    }
 
 def researcher_node(state: PipelineState) -> dict[str, Any]:
-    """Run the researcher agent and populate sources + research_brief."""
+    """Populate sources and research_brief, from a fixture or live research."""
     if _already_failed(state):
         return {}
 
@@ -334,12 +410,21 @@ def researcher_node(state: PipelineState) -> dict[str, Any]:
     start = time.perf_counter()
 
     try:
+        if config.fixture_path:
+            return _research_from_fixture(state, config, provider, start)
+
         with usage_scope() as collector:
             research = run_research(
                 topic=state.topic,
                 provider=config.provider,
                 max_queries=config.research_max_queries,
                 max_sources=config.max_sources,
+                evidence_mode=config.evidence_mode,
+                passage_chars=config.passage_chars,
+                brief_evidence_chars_per_source=config.brief_evidence_chars_per_source,
+                brief_evidence_total_chars=config.brief_evidence_total_chars,
+                raw_page_chars_cap=config.raw_page_chars_cap,
+                use_trafilatura_fallback=config.use_trafilatura_fallback,
             )
 
         metric = build_node_metric(
@@ -395,7 +480,6 @@ def researcher_node(state: PipelineState) -> dict[str, Any]:
             "status": "failed",
         }
 
-
 def writer_node(state: PipelineState) -> dict[str, Any]:
     """Write or surgically revise the draft; enforce caps and citation hygiene."""
     if _already_failed(state):
@@ -413,13 +497,17 @@ def writer_node(state: PipelineState) -> dict[str, Any]:
                     draft = _invoke_direct(
                         state=state,
                         config=config,
-                        messages=build_revision_messages(
+                                                messages=build_revision_messages(
                             topic=state.topic,
                             platform=_platform_value(state),
                             current_draft=state.draft,
                             sources=state.sources,
                             flagged_claims=_flagged_claims(state),
                             editor_notes=_editor_notes(state),
+                            evidence_mode=config.evidence_mode,
+                            passage_chars=config.passage_chars,
+                            evidence_chars_per_source=config.writer_evidence_chars_per_source,
+                            evidence_total_chars=config.revision_evidence_total_chars,
                         ),
                         run_name="writer.revise",
                         temperature=REVISION_TEMPERATURE,
@@ -434,6 +522,10 @@ def writer_node(state: PipelineState) -> dict[str, Any]:
                             sources=state.sources,
                         ),
                         provider=config.provider,
+                        evidence_mode=config.evidence_mode,
+                        passage_chars=config.passage_chars,
+                        evidence_chars_per_source=config.writer_evidence_chars_per_source,
+                        evidence_total_chars=config.writer_evidence_total_chars,
                     )
                     draft = output.draft
             else:
@@ -446,6 +538,16 @@ def writer_node(state: PipelineState) -> dict[str, Any]:
                     collector=collector,
                 )
 
+        # An empty revision must never overwrite a good draft.
+        empty_revision = False
+        if not draft.strip():
+            if state.draft:
+                logger.warning("writer returned empty draft; keeping previous draft")
+                draft = state.draft
+                empty_revision = True
+            else:
+                raise RuntimeError("Writer returned an empty draft on the first pass.")
+
         metric = build_node_metric(
             agent=WRITER_NODE,
             round_number=next_round,
@@ -456,11 +558,33 @@ def writer_node(state: PipelineState) -> dict[str, Any]:
         )
 
         draft, truncated = _enforce_draft_cap(draft, config.max_draft_chars)
-        invalid = _invalid_citations(draft, state.sources)
         uncited = find_uncited_sentences(draft) if state.sources else []
+
+        expanded_uncited = False
+        if state.draft and state.sources and len(uncited) > state.uncited_sentence_count:
+            logger.warning(
+                "revision raised uncited sentences %d -> %d; keeping previous draft",
+                state.uncited_sentence_count,
+                len(uncited),
+            )
+            draft = state.draft
+            uncited = find_uncited_sentences(draft)
+            expanded_uncited = True
+
+        invalid = _invalid_citations(draft, state.sources)
 
         warnings: list[str] = []
         history: list[HistoryEvent] = []
+
+        if empty_revision:
+            detail = "revision returned empty output; previous draft retained"
+            warnings.append(detail)
+            history.append(_writer_warning_event(next_round, "empty_revision", detail))
+
+        if expanded_uncited:
+            detail = "revision added uncited sentences; previous draft retained"
+            warnings.append(detail)
+            history.append(_writer_warning_event(next_round, "revision_expanded", detail))
 
         if truncated:
             detail = f"writer draft truncated to {config.max_draft_chars} chars"
@@ -472,7 +596,7 @@ def writer_node(state: PipelineState) -> dict[str, Any]:
             warnings.append(detail)
             history.append(_writer_warning_event(next_round, "invalid_citations", detail))
 
-        if state.sources and not _extract_cited_ids(draft):
+        if state.sources and not extract_cited_ids(draft):
             detail = "writer produced a grounded draft with zero citations"
             warnings.append(detail)
             history.append(_writer_warning_event(next_round, "zero_citations", detail))
@@ -580,7 +704,7 @@ def fact_checker_node(state: PipelineState) -> dict[str, Any]:
 
     try:
         with usage_scope() as collector:
-            report = run_fact_check(
+                        report = run_fact_check(
                 topic=state.topic,
                 platform=_platform_value(state),
                 draft=state.draft or "",
@@ -590,8 +714,15 @@ def fact_checker_node(state: PipelineState) -> dict[str, Any]:
                 chunk_chars=config.chunk_chars,
                 max_claims_per_chunk=config.max_claims_per_chunk,
                 batch_size=config.fact_check_batch_size,
+                extraction_mode=config.claim_extraction,
+                prior_claims=state.claims,
+                evidence_mode=config.evidence_mode,
+                passage_chars=config.passage_chars,
+                evidence_chars_per_claim=config.verifier_evidence_chars_per_claim,
+                max_prompt_chars=config.max_prompt_chars,
+                skip_recommendations=config.skip_recommendations,
             )
-
+                        
         metric = build_node_metric(
             agent=FACT_CHECKER_NODE,
             round_number=round_number,
@@ -614,12 +745,32 @@ def fact_checker_node(state: PipelineState) -> dict[str, Any]:
                 f"fact_checker marked {error_claims} claim(s) UNSUPPORTED due to "
                 "verification errors; treat unsupported_rate with caution"
             )
+        if report.claims_truncated:
+            warnings.append(
+                f"fact_checker truncated claims at max_claims={config.max_claims}"
+            )
+        if report.coverage < MIN_FACT_CHECK_COVERAGE:
+            warnings.append(
+                f"fact_checker coverage={report.coverage:.2f}: some cited sources were never checked"
+            )
+        if report.reused_claims:
+            logger.info(
+                "fact_checker reused %d verdict(s) from the previous round",
+                report.reused_claims,
+            )
+        if report.quote_failures:
+            warnings.append(
+                f"fact_checker could not verify {report.quote_failures} supporting quote(s); "
+                "verdicts retained, quote discipline flagged"
+            )
 
         return {
             "claims": claims,
             "unsupported_rate": report.unsupported_rate,
             "contradicted_rate": report.contradicted_rate,
+            "fact_check_coverage": report.coverage,
             "verification_error_claims": error_claims,
+            "quote_failures": report.quote_failures,
             "metrics": [metric],
             "warnings": warnings,
         }
@@ -700,6 +851,8 @@ def finalize_node(state: PipelineState) -> dict[str, Any]:
     if best is None:
         return {"metrics": [metric]}
 
+    last_snapshot = max(state.round_snapshots, key=lambda snap: snap.round)
+
     claims = [Claim.model_validate(claim) for claim in best.claims]
     feedback = (
         EditorFeedback.model_validate(best.editor_feedback)
@@ -731,10 +884,11 @@ def finalize_node(state: PipelineState) -> dict[str, Any]:
         "editor_feedback": feedback,
         "unsupported_rate": best.unsupported_rate,
         "contradicted_rate": best.contradicted_rate,
+        "fact_check_coverage": best.coverage,
         "verification_error_claims": best.verification_error_claims,
         "uncited_sentence_count": best.uncited_count,
         "selected_round": best.round,
-        "last_round_draft": state.draft,
+        "last_round_draft": last_snapshot.draft,
         "metrics": [metric],
         "history": [event],
         "warnings": warnings,

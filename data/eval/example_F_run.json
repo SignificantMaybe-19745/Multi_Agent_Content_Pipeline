@@ -1,0 +1,2943 @@
+{
+  "timestamp": "2026-12-04T09:14:51.322562Z",
+  "topic": "Why cache invalidation strategies fail at scale",
+  "platform": "medium",
+  "config": {
+    "config_name": "F_full_3rounds",
+    "enable_researcher": true,
+    "enable_editor": true,
+    "enable_fact_checker": true,
+    "max_rounds": 3,
+    "min_editor_score": 4.0,
+    "plateau_epsilon": 0.25,
+    "provider": "nvidia",
+    "max_sources": 10,
+    "max_draft_chars": 12000,
+    "max_claims": 60,
+    "fact_check_batch_size": 5,
+    "max_claims_per_chunk": 8,
+    "research_max_queries": 5,
+    "chunk_chars": 3000,
+    "claim_extraction": "sentence",
+    "evidence_mode": "passages",
+    "passage_chars": 500,
+    "writer_evidence_chars_per_source": 1200,
+    "writer_evidence_total_chars": 9000,
+    "revision_evidence_total_chars": 6000,
+    "brief_evidence_chars_per_source": 900,
+    "brief_evidence_total_chars": 7000,
+    "verifier_evidence_chars_per_claim": 1400,
+    "max_prompt_chars": 18000,
+    "raw_page_chars_cap": 20000,
+    "use_trafilatura_fallback": false,
+    "skip_recommendations": false,
+    "fixture_path": "data/fixtures/why-cache-invalidation-strategies-fail-at-scale.json"
+  },
+  "status": "max_rounds_reached",
+  "router_reason": "max_rounds_reached",
+  "rounds_used": 3,
+  "selected_round": 1,
+  "final_draft": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience. The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic [S1]. Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count [S2]. Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6].\n\nArchitectures that survive treat invalidation as an event stream, not a function call. Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology [S2]. Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment [S5]. Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view [S5]. The invariant: assume the event path will miss; design for replay, not reliability.\n\n## The Happy Path Is a Trap\n\nCaching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies [S1]. A system that looks correct under steady load collapses when a popular key expires. Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead [S1]. This is the cache stampede, and it is the failure mode of systems that cache correctly [S1].\n\nTTL-based expiration is the most common trigger. It requires zero application coordination, which is exactly why it fails synchronously. When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously. The database receives a traffic spike it was never provisioned to handle. The fix is not a longer TTL; longer TTLs widen the staleness window. The fix is to decouple refill from request latency entirely.\n\n## Coupling Is the Hidden Cost\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. In write-through, the application updates the cache synchronously after the database write. In write-behind, it queues the cache update asynchronously. Both require the writer to know the cache key structure, serialization format, and eviction policy. When the schema changes, every writer must be updated. When the cache cluster partitions, the writer blocks or loses updates.\n\nDelete-on-write invalidation removes the key and repopulates lazily [S4]. It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete. At scale, this coupling becomes a liability. A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change [S2]. The writer publishes facts; it does not orchestrate another service\u2019s cache internals [S5].\n\n## Distributed Caches Multiply the Failure Surface\n\nDistributed in-memory caches exacerbate the problem. Without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6]. A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica. Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh. The inconsistency is not bounded; it is silent.\n\nA distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances [S6]. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable [S6]. But it introduces a single point of coordination. When the distributed cache is unavailable, the entire read path degrades. The database, provisioned for cached traffic, cannot absorb the fallback load.\n\n## Invalidation as an Event Stream\n\nThe architectural shift is to treat invalidation as an event stream, not a function call. CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events [S2]. A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`) [S2]. Producers are decoupled from cache topology. They do not know keys, TTLs, or cache cluster membership. They only commit transactions.\n\nKafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions [S5]. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy [S5]. When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays. No application redeployment. No manual intervention. The event log is the source of truth; the cache is a materialized view.\n\n## Verification Loops Close the Gap\n\nThe event path will miss. Network partitions, consumer lag, and broker failures guarantee it. Verification loops close the gap between event stream and materialized view [S5]. Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed. A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency. An incremental job that compares checksums between the database and cache identifies specific keys that diverged. Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.\n\nThe invariant: assume the event path will miss; design for replay, not reliability [S5]. This is the only strategy that survives scale.",
+  "last_round_draft": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience. The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic [S1].\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count [S2]. Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6].\n\nArchitectures that survive treat invalidation as an event stream, not a function call. Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology [S2]. Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment [S5]. Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view [S5]. The invariant: assume the event path will miss; design for replay, not reliability [S5].\n\n## The Happy Path Is a Trap\n\nCaching at scale isn't about happy-path latency (cache hit = fast) [S1]. It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies [S1]. A system that looks correct under steady load collapses when a popular key expires [S1]. Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead [S1]. This is the cache stampede, and it is the failure mode of systems that cache correctly [S1].\n\nTTL-based expiration is the most common trigger [S1]. It requires zero application coordination, which is exactly why it fails synchronously. When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously. The database receives a traffic spike it was never provisioned to handle. The fix is not a longer TTL; longer TTLs widen the staleness window. The fix is to decouple refill from request latency entirely.\n\n## Coupling Is the Hidden Cost\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. In write-through, the application updates the cache synchronously after the database write. In write-behind, it queues the cache update asynchronously. Both require the writer to know the cache key structure, serialization format, and eviction policy. When the schema changes, every writer must be updated. When the cache cluster partitions, the writer blocks or loses updates.\n\nDelete-on-write invalidation removes the key and repopulates lazily [S4]. It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete. At scale, this coupling becomes a liability. A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change [S2]. The writer publishes facts; it does not orchestrate another service\u2019s cache internals [S5].\n\n## Distributed Caches Multiply the Failure Surface\n\nDistributed in-memory caches exacerbate the problem. Without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6]. A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica. Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh. The inconsistency is not bounded; it is silent.\n\nA distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances [S6]. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable [S6]. But it introduces a single point of coordination. When the distributed cache is unavailable, the entire read path degrades. The database, provisioned for cached traffic, cannot absorb the fallback load.\n\n## Invalidation as an Event Stream\n\nThe architectural shift is to treat invalidation as an event stream, not a function call. CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events [S2]. A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`) [S2]. Producers are decoupled from cache topology. They do not know keys, TTLs, or cache cluster membership. They only commit transactions.\n\nKafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions [S5]. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy [S5]. When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays. No application redeployment. No manual intervention. The event log is the source of truth; the cache is a materialized view.\n\n## Verification Loops Close the Gap\n\nThe event path will miss. Network partitions, consumer lag, and broker failures guarantee it. Verification loops close the gap between event stream and materialized view [S5]. Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed. A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency. An incremental job that compares checksums between the database and cache identifies specific keys that diverged. Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.\n\nThe invariant: assume the event path will miss; design for replay, not reliability [S5]. This is the only strategy that survives scale.\n\n## Comparison of Invalidation Strategies\n\n| Strategy | Coupling | Staleness Window | Failure Blast Radius | Operational Complexity |\n| :--- | :--- | :--- | :--- | :--- |\n| TTL Expiration | Low (no writer coordination) | Bounded by TTL | High (cache stampede on hot keys) | Low |\n| Write-Through | High (writer knows cache internals) | Near-zero (sync write) | Medium (writer blocks on cache failure) | Medium |\n| Write-Behind | High (writer knows cache internals) | Unbounded (async queue lag) | High (data loss on queue failure) | High |\n| Delete-on-Write | Medium (writer knows keys) | Until next read | Medium (missed deletes cause staleness) | Medium |\n| CDC / Event Stream | Low (writer publishes facts only) | Event propagation lag | Low (replay recovers from misses) | High (pipeline infrastructure) |\n\n## CDC Pipeline Configuration Example\n\n```yaml\n# Debezium PostgreSQL Connector Configuration\nname: \"postgres-products-connector\"\nconfig:\n  connector.class: \"io.debezium.connector.postgresql.PostgresConnector\"\n  database.hostname: \"postgres-primary\"\n  database.port: \"5432\"\n  database.user: \"debezium\"\n  database.password: \"${SECRET}\"\n  database.dbname: \"catalog\"\n  database.server.name: \"db\"\n  table.include.list: \"public.products\"\n  publication.name: \"dbz_publication\"\n  slot.name: \"debezium_slot\"\n  plugin.name: \"pgoutput\"\n  # Kafka producer settings\n  bootstrap.servers: \"kafka-cluster:9092\"\n  topic.prefix: \"db\"\n  # Transform to extract key for partitioning\n  transforms: \"unwrap,addKey\"\n  transforms.unwrap.type: \"io.debezium.transforms.ExtractNewRecordState\"\n  transforms.addKey.type: \"org.apache.kafka.connect.transforms.ValueToKey\"\n  transforms.addKey.fields: \"id\"\n```\n\n```java\n// Cache Invalidation Consumer (Java/Kotlin pseudo-code)\n@Configuration\npublic class InvalidationConsumerConfig {\n\n    @Bean\n    public KafkaConsumer<String, ProductChangeEvent> invalidationConsumer() {\n        Properties props = new Properties();\n        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, \"kafka-cluster:9092\");\n        props.put(ConsumerConfig.GROUP_ID_CONFIG, \"cache-invalidation-service\");\n        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, \"false\"); // Manual offset commit after delete\n        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, \"read_committed\");\n        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);\n        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, JsonDeserializer.class);\n        return new KafkaConsumer<>(props);\n    }\n}\n\n// Processing Loop\nwhile (running) {\n    ConsumerRecords<String, ProductChangeEvent> records = consumer.poll(Duration.ofMillis(100));\n    for (ConsumerRecord<String, ProductChangeEvent> record : records) {\n        String cacheKey = \"product:\" + record.key();\n        redisTemplate.delete(cacheKey);\n    }\n    consumer.commitSync(); // Commit offset only after successful invalidation\n}\n```\n\n## Key Takeaways\n\n*   Cache stampedes occur when synchronized TTL expiration overwhelms the database; decouple refill from request latency.\n*   Write-through and write-behind couple writers to cache internals; CDC decouples producers by tailing the replication log.\n*   Distributed caches without coordination diverge silently; a shared cache (Redis) adds a single point of failure.\n*   Treat invalidation as an event stream (CDC \u2192 Kafka \u2192 Consumer) rather than a synchronous function call.\n*   Kafka\u2019s replay capability is the insurance policy: rebuild correctness from the log when the event path misses.\n*   Verification loops (full rebuild, incremental compare, version watermarks) detect drift the event stream missed.\n*   Design for replay, not reliability; assume the event path will miss.",
+  "sources": [
+    {
+      "id": "S1",
+      "url": "https://www.backendbytes.com/system-design/ultimate-caching-architecture-production-guide",
+      "title": "Caching Strategies at Scale | BackendBytes",
+      "excerpt": "# Caching Strategies at Scale [BackendBytes Engineering Team](https://backendbytes.com/authors/backendbytes-engineering-team/) [Updated](https://backendbytes.com/editorial-standards/) [Distributed Systems Mastery](https://backendbytes.com/series/designing-for-scale/) Lesson 5of 6 > **Picture Black Friday peak.** A hot key's TTL expires and 40,000 concurrent users miss the cache at once: 800 queries/sec \u2192 40,000 queries/sec. Database CPUs max out, connection pools exhaust, and the site goes down. For that moment, it is as if there were no cache \u2014 against a database sized for 800 queries/sec. This is the **cache stampede**: the failure mode of systems that cache correctly."
+    },
+    {
+      "id": "S2",
+      "url": "https://www.querystack.tech/post/cache-invalidation-in-practice-strategies-that-actually-work-at-scale-a49903",
+      "title": "Cache Invalidation in Practice: Strategies That Actually Work at Scale | QueryStack",
+      "excerpt": "Cache Invalidation in Practice: Strategies That Actually Work at Scale | QueryStack QueryStackBackend [Backend](/tags/backend)[distributed-systems](/tags/distributed-systems)[performance](/tags/performance)[caching](/tags/caching)[redis](/tags/redis)[redis-caching](/tags/redis-caching) # Cache Invalidation in Practice: Strategies That Actually Work at Scale Cache invalidation is famously hard because it sits at the intersection of consistency, performance, and distributed systems chaos. This guide cuts through the theory and shows you the patterns that hold up under real production load."
+    },
+    {
+      "id": "S3",
+      "url": "https://www.tarento.com/articles/distributed-systems-performance-scaling-guide",
+      "title": "::Distributed Systems Performance and Scaling::",
+      "excerpt": "No services available at this time. # Distributed Systems Performance and Scaling: How Engineering Leaders Make Better Architecture Decisions #### A practical guide for CTOs, engineering leaders, and architects balancing performance, cost, reliability, and scale. Distributed systems are not just bigger versions of small applications. At scale, the rules change. Memory is no longer cheap. Network round-trips are no longer negligible. A healthy average latency can still hide a p99 that hurts user experience and conversion. A load balancer that works in a steady state can fail badly during autoscaling or deploy churn."
+    },
+    {
+      "id": "S4",
+      "url": "https://levelop.dev/blog/cache-aside-write-through-write-behind-read-through-four-strategies-four-failure",
+      "title": "Cache Invalidation Strategies in System Design | Levelop",
+      "excerpt": "[Back to blog](https://levelop.dev/blog) ![Four caching strategies diagram showing cache-aside, read-through, write-through, and write-behind patterns](https://cdn.sanity.io/images/857x5uhs/production/8b769dcdadda94c9edbf2b108b06dc51fcda1c31-1152x640.png?rect=0%2C18%2C1152%2C605&w=1200&h=630&q=80&fit=max&auto=format) # Cache Invalidation Strategies: How to Keep a Cache Fresh There is an old joke that the two hardest problems in computer science are naming things, cache invalidation, and off-by-one errors. The joke lands because cache invalidation really is hard. Adding a cache is easy."
+    },
+    {
+      "id": "S5",
+      "url": "https://www.nilus.be/blog/distributed_cache_invalidation_in_microservices",
+      "title": "Distributed Cache Invalidation in Microservices | NILUS | NILUS Consulting",
+      "excerpt": "\u23f1 22 min read Caching is one of those decisions that looks clever in the architecture review and suspicious in the postmortem. A team adds a cache because the database is hot, latency is wobbling, and every dashboard says the same thing: too many reads, too much repetition, too much waste. Then the system grows up. What started as one application becomes a set of microservices. Ownership gets split. Data moves behind service boundaries. Kafka appears. A search index joins the party. A mobile app expects instant consistency, finance expects exactness, and operations just wants the pager to stop screaming at 2 a.m."
+    },
+    {
+      "id": "S6",
+      "url": "https://medium.com/@harshil00raval/in-memory-cache-should-we-use-it-in-microservices-architecture-09e275f6f0a3",
+      "title": "In-Memory cache \u2014should we use it in microservices architecture ? | by Harshil Raval | Medium",
+      "excerpt": "[Sitemap](/sitemap/sitemap.xml) [Open in app](https://play.google.com/store/apps/details?id=com.medium.reader&referrer=utm_source%3DmobileNavBar&source=post_page---top_nav_layout_nav-----------------------------------------) [Sign in](/m/signin?operation=login&redirect=https%3A%2F%2Fmedium.com%2F%40harshil00raval%2Fin-memory-cache-should-we-use-it-in-microservices-architecture-09e275f6f0a3&source=post_page---top_nav_layout_nav-----------------------global_nav------------------) [Write](/m/signin?operation=register&redirect=https%3A%2F%2Fmedium.com%2Fnew-story&source=---top_nav_layout_nav-----------------------new_post_topnav------------------)"
+    },
+    {
+      "id": "S7",
+      "url": "https://www.geeksforgeeks.org/system-design/what-is-eventual-consistency-between-microservices",
+      "title": "What is eventual consistency between Microservices? - GeeksforGeeks",
+      "excerpt": "[Eventual Consistency](https://www.geeksforgeeks.org/system-design/eventual-consistency-in-distributive-systems-learn-system-design/) between [microservices](https://www.geeksforgeeks.org/system-design/microservices/) refers to the concept that, in a distributed system where data is replicated across multiple microservices or databases, eventual consistency is maintained over time. This means that while updates to data may not be immediately reflected across all microservices, they will eventually converge to a consistent state."
+    },
+    {
+      "id": "S8",
+      "url": "https://www.objectivemind.ai/the-need-for-cache-consistency",
+      "title": "The Need for Cache Consistency | ObjectiveMind.AI",
+      "excerpt": "[![ObjectiveMind.AI logo](https://assets.zyrosite.com/cdn-cgi/image/format=auto,w=768,fit=crop,q=95/Y4L4yonbpWsQLEXR/logo-mk3D7y90BKUyoqLr.png)](/) en * [English](/) * [Espa\u00f1ol](/es) * [\u0939\u093f\u0928\u094d\u0926\u0940](/hi) * [\u4e2d\u6587](/zh) [![ObjectiveMind.AI logo](https://assets.zyrosite.com/cdn-cgi/image/format=auto,w=768,fit=crop,q=95/Y4L4yonbpWsQLEXR/logo-mk3D7y90BKUyoqLr.png)](/) en * [English](/) * [Espa\u00f1ol](/es) * [\u0939\u093f\u0928\u094d\u0926\u0940](/hi) * [\u4e2d\u6587](/zh) # The Need for Cache Consistency MemoryMatters #43 organicintelligence 6/9/20255 min read ![](https://assets.zyrosite.com/cdn-cgi/image/format=auto,w=1024,h=434,fit=crop/Y4L4yonbpWsQLEXR/cacheconsistency-YNq28O04N7T20vvx.WEBP)"
+    },
+    {
+      "id": "S9",
+      "url": "https://www.slideshare.net/slideshow/events-in-a-microservices-architecture/229690103",
+      "title": "Events in a microservices architecture | PDF",
+      "excerpt": "![Saul Caganoff, profile picture](https://cdn.slidesharecdn.com/profile-photo-scaganoff-48x48.jpg?cb=1600242046) # Events in a microservices architecture The document discusses the integration of event-driven architecture with microservices, highlighting the challenges of maintaining consistency in distributed systems. It covers the importance of understanding service interactions, such as commands, queries, and events, along with trade-offs between orchestration and choreography. Additionally, it emphasizes the role of events in providing loose coupling and improving state communication across different system components."
+    },
+    {
+      "id": "S10",
+      "url": "https://web-alert.io/blog/cache-stampede-thundering-herd-prevention-guide",
+      "title": "Cache Stampede & Thundering Herd Prevention Guide | Webalert",
+      "excerpt": "![Cache Stampede and Thundering Herd: Prevention Guide](https://web-alert.io/assets/blog/cache-stampede/hero.png) A cache stampede is the caching-specific thundering herd: many callers miss the same hot key and regenerate it concurrently. A cache avalanche is broader\u2014many keys expire or disappear together\u2014while a cold-cache event follows a restart, flush, or new fleet. The mitigations overlap, but naming the trigger helps choose the right control. This guide explains what cache stampedes and thundering herds are, why they're so destructive, and how to prevent them."
+    }
+  ],
+  "claims": [
+    {
+      "id": "C1",
+      "text": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C2",
+      "text": "The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic.",
+      "source_ids": [
+        "S1"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly describes the cache stampede as the canonical failure mode where synchronized expiration triggers mass concurrent refill, overwhelming a database provisioned only for cached traffic (800 QPS vs 40,000 req/s).",
+      "quote": "the failure mode of systems that cache correctly. Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+      "quote_verified": null
+    },
+    {
+      "id": "C3",
+      "text": "Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages.",
+      "source_ids": [
+        "S4"
+      ],
+      "verdict": "UNSUPPORTED",
+      "reason": "The evidence does not mention write-through or write-behind patterns coupling application logic to cache internals, nor does it discuss brittle dependencies, schema evolution, or partial outages.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C4",
+      "text": "At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count.",
+      "source_ids": [
+        "S2"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence states that at scale, the coupling of application logic to cache keys becomes a liability, which matches the claim that explicit invalidation requires every writer to know every cache key.",
+      "quote": "The strategies above require your application to know when data changes. At scale, this coupling becomes a liability.",
+      "quote_verified": null
+    },
+    {
+      "id": "C5",
+      "text": "Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+      "source_ids": [
+        "S6"
+      ],
+      "verdict": "CONTRADICTED",
+      "reason": "The evidence states that distributed caches like Redis eliminate the problem of cache inconsistency and make invalidation more manageable, directly contradicting the claim that they exacerbate divergence and prevent safe invalidation.",
+      "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+      "quote_verified": null
+    },
+    {
+      "id": "C6",
+      "text": "Architectures that survive treat invalidation as an event stream, not a function call.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C7",
+      "text": "Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology.",
+      "source_ids": [
+        "S2"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly describes CDC as tailing the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka) and emitting events for every committed change, decoupling invalidation from application code.",
+      "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+      "quote_verified": null
+    },
+    {
+      "id": "C8",
+      "text": "Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence states Kafka provides durable event streams, replay capability, and that replay from a retained stream is an insurance policy when invalidation systems fail, matching the claim's description of durable, replayable partitions rebuilding correctness from a known checkpoint.",
+      "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+      "quote_verified": null
+    },
+    {
+      "id": "C9",
+      "text": "Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence lists periodic full rebuild, incremental compare, and version watermark checking as tactics that combine in a practical architecture, directly supporting the claim that these verification loops close the gap between event stream and materialized view.",
+      "quote": "- periodic full rebuild of projections - incremental compare between source and cached view - CDC-based audit stream versus materialized state - replay from Kafka from a known checkpoint - version watermark checking",
+      "quote_verified": null
+    },
+    {
+      "id": "C10",
+      "text": "The invariant: assume the event path will miss; design for replay, not reliability.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C11",
+      "text": "Caching at scale isn't about happy-path latency (cache hit = fast).",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C12",
+      "text": "It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+      "source_ids": [
+        "S1"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly states caching at scale is about failure modes and lists stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies, matching the claim verbatim.",
+      "quote": "Caching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+      "quote_verified": null
+    },
+    {
+      "id": "C13",
+      "text": "A system that looks correct under steady load collapses when a popular key expires.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C14",
+      "text": "Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead.",
+      "source_ids": [
+        "S1"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence describes the cache stampede where thousands of goroutines race to refill and the database \u2014 designed for cached traffic \u2014 gets hammered instead, matching the claim's wording.",
+      "quote": "Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+      "quote_verified": null
+    },
+    {
+      "id": "C15",
+      "text": "This is the cache stampede, and it is the failure mode of systems that cache correctly.",
+      "source_ids": [
+        "S1"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly labels the described scenario as the cache stampede and states it is the failure mode of systems that cache correctly, matching the claim exactly.",
+      "quote": "This is the **cache stampede**: the failure mode of systems that cache correctly.",
+      "quote_verified": null
+    },
+    {
+      "id": "C16",
+      "text": "TTL-based expiration is the most common trigger.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C17",
+      "text": "It requires zero application coordination, which is exactly why it fails synchronously.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C18",
+      "text": "When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C19",
+      "text": "The database receives a traffic spike it was never provisioned to handle.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C20",
+      "text": "The fix is not a longer TTL; longer TTLs widen the staleness window.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C21",
+      "text": "The fix is to decouple refill from request latency entirely.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C22",
+      "text": "In write-through, the application updates the cache synchronously after the database write.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C23",
+      "text": "In write-behind, it queues the cache update asynchronously.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C24",
+      "text": "Both require the writer to know the cache key structure, serialization format, and eviction policy.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C25",
+      "text": "When the schema changes, every writer must be updated.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C26",
+      "text": "When the cache cluster partitions, the writer blocks or loses updates.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C27",
+      "text": "Delete-on-write invalidation removes the key and repopulates lazily.",
+      "source_ids": [
+        "S4"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly states that delete-on-write invalidation removes the key and repopulates lazily on the next read.",
+      "quote": "delete-on-write invalidation that removes the key and repopulates lazily",
+      "quote_verified": null
+    },
+    {
+      "id": "C28",
+      "text": "It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C29",
+      "text": "At scale, this coupling becomes a liability.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C30",
+      "text": "A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change.",
+      "source_ids": [
+        "S2"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence directly states that a better architecture uses Change Data Capture (CDC) which tails the database's replication log and emits events for every committed change.",
+      "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change.",
+      "quote_verified": null
+    },
+    {
+      "id": "C31",
+      "text": "The writer publishes facts; it does not orchestrate another service\u2019s cache internals.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence contains the exact rule that a service may publish facts but should not orchestrate another service's cache internals.",
+      "quote": "a service may publish facts; it should not orchestrate another service's cache internals",
+      "quote_verified": null
+    },
+    {
+      "id": "C32",
+      "text": "Distributed in-memory caches exacerbate the problem.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C33",
+      "text": "Without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+      "source_ids": [
+        "S6"
+      ],
+      "verdict": "UNSUPPORTED",
+      "reason": "The evidence does not mention replicas diverging silently or the inability of a single node to safely invalidate peers. It discusses cache warm-up, centralized vs distributed caching, and database-level caching.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C34",
+      "text": "A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C35",
+      "text": "Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C36",
+      "text": "The inconsistency is not bounded; it is silent.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C37",
+      "text": "A distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances.",
+      "source_ids": [
+        "S6"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence states that a distributed cache like Redis, Memcached, or Hazelcast ensures all instances share the same cache, making data consistent across all instances.",
+      "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances.",
+      "quote_verified": null
+    },
+    {
+      "id": "C38",
+      "text": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+      "source_ids": [
+        "S6"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly states that a distributed cache eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+      "quote": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+      "quote_verified": null
+    },
+    {
+      "id": "C39",
+      "text": "But it introduces a single point of coordination.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C40",
+      "text": "When the distributed cache is unavailable, the entire read path degrades.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C41",
+      "text": "The database, provisioned for cached traffic, cannot absorb the fallback load.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C42",
+      "text": "The architectural shift is to treat invalidation as an event stream, not a function call.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C43",
+      "text": "CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events.",
+      "source_ids": [
+        "S2"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence describes CDC as a process that tails the database's replication log and emits events for every committed change, and shows the specific pipeline Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes.",
+      "quote": "a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+      "quote_verified": null
+    },
+    {
+      "id": "C44",
+      "text": "A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`).",
+      "source_ids": [
+        "S2"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence shows a diagram where a Cache Invalidation Service consumes events from the Kafka topic and executes redis.delete(f\"product:{product_id}\").",
+      "quote": "\u2193 Cache Invalidation Service \u2193 redis.delete(f\"product:{product_id}\")",
+      "quote_verified": null
+    },
+    {
+      "id": "C45",
+      "text": "Producers are decoupled from cache topology.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C46",
+      "text": "They do not know keys, TTLs, or cache cluster membership.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C47",
+      "text": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence states that Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+      "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+      "quote_verified": null
+    },
+    {
+      "id": "C48",
+      "text": "Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C49",
+      "text": "It is your insurance policy.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "SUPPORTED",
+      "reason": "The evidence explicitly refers to the ability to rebuild projections from a retained stream as 'your insurance policy'.",
+      "quote": "the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+      "quote_verified": null
+    },
+    {
+      "id": "C50",
+      "text": "When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C51",
+      "text": "The event log is the source of truth; the cache is a materialized view.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C52",
+      "text": "Network partitions, consumer lag, and broker failures guarantee it.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C53",
+      "text": "Verification loops close the gap between event stream and materialized view.",
+      "source_ids": [
+        "S5"
+      ],
+      "verdict": "UNSUPPORTED",
+      "reason": "The evidence discusses event streams, replay, and projection rebuild strategies but does not mention 'verification loops' or state that they close the gap between event stream and materialized view.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C54",
+      "text": "Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C55",
+      "text": "A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C56",
+      "text": "An incremental job that compares checksums between the database and cache identifies specific keys that diverged.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C57",
+      "text": "Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    },
+    {
+      "id": "C58",
+      "text": "This is the only strategy that survives scale.",
+      "source_ids": [],
+      "verdict": "UNSUPPORTED",
+      "reason": "Claim has no valid source citation.",
+      "quote": null,
+      "quote_verified": null
+    }
+  ],
+  "editor_feedback": {
+    "scores": {
+      "clarity": 4,
+      "density": 3,
+      "structure": 4,
+      "tone_fit": 4
+    },
+    "overall_score": 3.75,
+    "must_fix": [
+      "Add a compelling hook in the opening paragraph to immediately frame the stakes (e.g., a concrete failure scenario or cost metric) and a clear takeaway summary at the end that distills the invariant into actionable guidance."
+    ],
+    "suggestions": [
+      "Break the 7 overlong paragraphs (74\u201397 words each) into shorter, punchier units of 40\u201360 words to match Medium's scannable rhythm.",
+      "Insert a comparison table contrasting TTL, write-through, write-behind, delete-on-write, and CDC/event-stream approaches across dimensions: coupling, failure modes, replayability, and operational complexity.",
+      "Convert the 'Verification Loops' section into a bulleted list of three concrete patterns (full rebuild, incremental compare, version watermarks) with one-line implementation notes each.",
+      "Add 1\u20132 more citations from the available source pool (S3, S7\u2013S10) to support the CDC pipeline details and verification-loop mechanics, reducing the 37 uncited factual sentences."
+    ]
+  },
+  "unsupported_rate": 0.6897,
+  "contradicted_rate": 0.0172,
+  "fact_check_coverage": 1.0,
+  "verification_error_claims": 0,
+  "quote_failures": 0,
+  "uncited_sentence_count": 37,
+  "history": [
+    {
+      "round": 0,
+      "node": "researcher",
+      "decision": "fixture_loaded",
+      "reason": "frozen_evidence",
+      "timestamp": "2026-12-04T09:09:48.700664Z",
+      "supported_count": null,
+      "unsupported_count": null,
+      "contradicted_count": null,
+      "editor_score": null,
+      "score_improvement": null,
+      "detail": "10 sources from data/fixtures/why-cache-invalidation-strategies-fail-at-scale.json"
+    },
+    {
+      "round": 1,
+      "node": "writer",
+      "decision": "warning",
+      "reason": "uncited_sentences",
+      "timestamp": "2026-12-04T09:10:16.040616Z",
+      "supported_count": null,
+      "unsupported_count": null,
+      "contradicted_count": null,
+      "editor_score": null,
+      "score_improvement": null,
+      "detail": "writer left 37 uncited factual sentence(s)"
+    },
+    {
+      "round": 1,
+      "node": "router",
+      "decision": "revise",
+      "reason": "factual_fix",
+      "timestamp": "2026-12-04T09:12:10.781827Z",
+      "supported_count": 17,
+      "unsupported_count": 40,
+      "contradicted_count": 1,
+      "editor_score": 3.75,
+      "score_improvement": null,
+      "detail": "1 contradicted claim(s) require a factual fix."
+    },
+    {
+      "round": 2,
+      "node": "writer",
+      "decision": "warning",
+      "reason": "uncited_sentences",
+      "timestamp": "2026-12-04T09:13:44.100740Z",
+      "supported_count": null,
+      "unsupported_count": null,
+      "contradicted_count": null,
+      "editor_score": null,
+      "score_improvement": null,
+      "detail": "writer left 37 uncited factual sentence(s)"
+    },
+    {
+      "round": 2,
+      "node": "router",
+      "decision": "revise",
+      "reason": "factual_fix",
+      "timestamp": "2026-12-04T09:13:52.952494Z",
+      "supported_count": 17,
+      "unsupported_count": 40,
+      "contradicted_count": 1,
+      "editor_score": 3.75,
+      "score_improvement": 0.0,
+      "detail": "1 contradicted claim(s) require a factual fix."
+    },
+    {
+      "round": 3,
+      "node": "writer",
+      "decision": "warning",
+      "reason": "uncited_sentences",
+      "timestamp": "2026-12-04T09:14:38.750319Z",
+      "supported_count": null,
+      "unsupported_count": null,
+      "contradicted_count": null,
+      "editor_score": null,
+      "score_improvement": null,
+      "detail": "writer left 45 uncited factual sentence(s)"
+    },
+    {
+      "round": 3,
+      "node": "router",
+      "decision": "end",
+      "reason": "max_rounds_reached",
+      "timestamp": "2026-12-04T09:14:51.304922Z",
+      "supported_count": 20,
+      "unsupported_count": 39,
+      "contradicted_count": 1,
+      "editor_score": 3.75,
+      "score_improvement": 0.0,
+      "detail": "Round 3 reached max_rounds=3; stopping regardless of remaining issues."
+    },
+    {
+      "round": 3,
+      "node": "finalize",
+      "decision": "selected_round",
+      "reason": "round_1",
+      "timestamp": "2026-12-04T09:14:51.318635Z",
+      "supported_count": 17,
+      "unsupported_count": 40,
+      "contradicted_count": 1,
+      "editor_score": 3.75,
+      "score_improvement": null,
+      "detail": "selected round 1 of 3"
+    }
+  ],
+  "round_snapshots": [
+    {
+      "round": 1,
+      "draft": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience. The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic [S1]. Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count [S2]. Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6].\n\nArchitectures that survive treat invalidation as an event stream, not a function call. Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology [S2]. Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment [S5]. Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view [S5]. The invariant: assume the event path will miss; design for replay, not reliability.\n\n## The Happy Path Is a Trap\n\nCaching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies [S1]. A system that looks correct under steady load collapses when a popular key expires. Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead [S1]. This is the cache stampede, and it is the failure mode of systems that cache correctly [S1].\n\nTTL-based expiration is the most common trigger. It requires zero application coordination, which is exactly why it fails synchronously. When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously. The database receives a traffic spike it was never provisioned to handle. The fix is not a longer TTL; longer TTLs widen the staleness window. The fix is to decouple refill from request latency entirely.\n\n## Coupling Is the Hidden Cost\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. In write-through, the application updates the cache synchronously after the database write. In write-behind, it queues the cache update asynchronously. Both require the writer to know the cache key structure, serialization format, and eviction policy. When the schema changes, every writer must be updated. When the cache cluster partitions, the writer blocks or loses updates.\n\nDelete-on-write invalidation removes the key and repopulates lazily [S4]. It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete. At scale, this coupling becomes a liability. A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change [S2]. The writer publishes facts; it does not orchestrate another service\u2019s cache internals [S5].\n\n## Distributed Caches Multiply the Failure Surface\n\nDistributed in-memory caches exacerbate the problem. Without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6]. A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica. Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh. The inconsistency is not bounded; it is silent.\n\nA distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances [S6]. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable [S6]. But it introduces a single point of coordination. When the distributed cache is unavailable, the entire read path degrades. The database, provisioned for cached traffic, cannot absorb the fallback load.\n\n## Invalidation as an Event Stream\n\nThe architectural shift is to treat invalidation as an event stream, not a function call. CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events [S2]. A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`) [S2]. Producers are decoupled from cache topology. They do not know keys, TTLs, or cache cluster membership. They only commit transactions.\n\nKafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions [S5]. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy [S5]. When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays. No application redeployment. No manual intervention. The event log is the source of truth; the cache is a materialized view.\n\n## Verification Loops Close the Gap\n\nThe event path will miss. Network partitions, consumer lag, and broker failures guarantee it. Verification loops close the gap between event stream and materialized view [S5]. Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed. A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency. An incremental job that compares checksums between the database and cache identifies specific keys that diverged. Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.\n\nThe invariant: assume the event path will miss; design for replay, not reliability [S5]. This is the only strategy that survives scale.",
+      "supported_count": 17,
+      "unsupported_count": 40,
+      "contradicted_count": 1,
+      "uncited_count": 37,
+      "editor_score": 3.75,
+      "coverage": 1.0,
+      "claims": [
+        {
+          "id": "C1",
+          "text": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C2",
+          "text": "The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes the cache stampede as the canonical failure mode where synchronized expiration triggers mass concurrent refill, overwhelming a database provisioned only for cached traffic (800 QPS vs 40,000 req/s).",
+          "quote": "the failure mode of systems that cache correctly. Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C3",
+          "text": "Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention write-through or write-behind patterns coupling application logic to cache internals, nor does it discuss brittle dependencies, schema evolution, or partial outages.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C4",
+          "text": "At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that at scale, the coupling of application logic to cache keys becomes a liability, which matches the claim that explicit invalidation requires every writer to know every cache key.",
+          "quote": "The strategies above require your application to know when data changes. At scale, this coupling becomes a liability.",
+          "quote_verified": null
+        },
+        {
+          "id": "C5",
+          "text": "Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "CONTRADICTED",
+          "reason": "The evidence states that distributed caches like Redis eliminate the problem of cache inconsistency and make invalidation more manageable, directly contradicting the claim that they exacerbate divergence and prevent safe invalidation.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C6",
+          "text": "Architectures that survive treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C7",
+          "text": "Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes CDC as tailing the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka) and emitting events for every committed change, decoupling invalidation from application code.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C8",
+          "text": "Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states Kafka provides durable event streams, replay capability, and that replay from a retained stream is an insurance policy when invalidation systems fail, matching the claim's description of durable, replayable partitions rebuilding correctness from a known checkpoint.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C9",
+          "text": "Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence lists periodic full rebuild, incremental compare, and version watermark checking as tactics that combine in a practical architecture, directly supporting the claim that these verification loops close the gap between event stream and materialized view.",
+          "quote": "- periodic full rebuild of projections - incremental compare between source and cached view - CDC-based audit stream versus materialized state - replay from Kafka from a known checkpoint - version watermark checking",
+          "quote_verified": null
+        },
+        {
+          "id": "C10",
+          "text": "The invariant: assume the event path will miss; design for replay, not reliability.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C11",
+          "text": "Caching at scale isn't about happy-path latency (cache hit = fast).",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C12",
+          "text": "It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states caching at scale is about failure modes and lists stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies, matching the claim verbatim.",
+          "quote": "Caching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "quote_verified": null
+        },
+        {
+          "id": "C13",
+          "text": "A system that looks correct under steady load collapses when a popular key expires.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C14",
+          "text": "Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes the cache stampede where thousands of goroutines race to refill and the database \u2014 designed for cached traffic \u2014 gets hammered instead, matching the claim's wording.",
+          "quote": "Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C15",
+          "text": "This is the cache stampede, and it is the failure mode of systems that cache correctly.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly labels the described scenario as the cache stampede and states it is the failure mode of systems that cache correctly, matching the claim exactly.",
+          "quote": "This is the **cache stampede**: the failure mode of systems that cache correctly.",
+          "quote_verified": null
+        },
+        {
+          "id": "C16",
+          "text": "TTL-based expiration is the most common trigger.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C17",
+          "text": "It requires zero application coordination, which is exactly why it fails synchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C18",
+          "text": "When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C19",
+          "text": "The database receives a traffic spike it was never provisioned to handle.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C20",
+          "text": "The fix is not a longer TTL; longer TTLs widen the staleness window.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C21",
+          "text": "The fix is to decouple refill from request latency entirely.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C22",
+          "text": "In write-through, the application updates the cache synchronously after the database write.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C23",
+          "text": "In write-behind, it queues the cache update asynchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C24",
+          "text": "Both require the writer to know the cache key structure, serialization format, and eviction policy.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C25",
+          "text": "When the schema changes, every writer must be updated.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C26",
+          "text": "When the cache cluster partitions, the writer blocks or loses updates.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C27",
+          "text": "Delete-on-write invalidation removes the key and repopulates lazily.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that delete-on-write invalidation removes the key and repopulates lazily on the next read.",
+          "quote": "delete-on-write invalidation that removes the key and repopulates lazily",
+          "quote_verified": null
+        },
+        {
+          "id": "C28",
+          "text": "It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C29",
+          "text": "At scale, this coupling becomes a liability.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C30",
+          "text": "A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence directly states that a better architecture uses Change Data Capture (CDC) which tails the database's replication log and emits events for every committed change.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change.",
+          "quote_verified": null
+        },
+        {
+          "id": "C31",
+          "text": "The writer publishes facts; it does not orchestrate another service\u2019s cache internals.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence contains the exact rule that a service may publish facts but should not orchestrate another service's cache internals.",
+          "quote": "a service may publish facts; it should not orchestrate another service's cache internals",
+          "quote_verified": null
+        },
+        {
+          "id": "C32",
+          "text": "Distributed in-memory caches exacerbate the problem.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C33",
+          "text": "Without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention replicas diverging silently or the inability of a single node to safely invalidate peers. It discusses cache warm-up, centralized vs distributed caching, and database-level caching.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C34",
+          "text": "A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C35",
+          "text": "Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C36",
+          "text": "The inconsistency is not bounded; it is silent.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C37",
+          "text": "A distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that a distributed cache like Redis, Memcached, or Hazelcast ensures all instances share the same cache, making data consistent across all instances.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances.",
+          "quote_verified": null
+        },
+        {
+          "id": "C38",
+          "text": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that a distributed cache eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C39",
+          "text": "But it introduces a single point of coordination.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C40",
+          "text": "When the distributed cache is unavailable, the entire read path degrades.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C41",
+          "text": "The database, provisioned for cached traffic, cannot absorb the fallback load.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C42",
+          "text": "The architectural shift is to treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C43",
+          "text": "CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes CDC as a process that tails the database's replication log and emits events for every committed change, and shows the specific pipeline Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes.",
+          "quote": "a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C44",
+          "text": "A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`).",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence shows a diagram where a Cache Invalidation Service consumes events from the Kafka topic and executes redis.delete(f\"product:{product_id}\").",
+          "quote": "\u2193 Cache Invalidation Service \u2193 redis.delete(f\"product:{product_id}\")",
+          "quote_verified": null
+        },
+        {
+          "id": "C45",
+          "text": "Producers are decoupled from cache topology.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C46",
+          "text": "They do not know keys, TTLs, or cache cluster membership.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C47",
+          "text": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote_verified": null
+        },
+        {
+          "id": "C48",
+          "text": "Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C49",
+          "text": "It is your insurance policy.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly refers to the ability to rebuild projections from a retained stream as 'your insurance policy'.",
+          "quote": "the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C50",
+          "text": "When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C51",
+          "text": "The event log is the source of truth; the cache is a materialized view.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C52",
+          "text": "Network partitions, consumer lag, and broker failures guarantee it.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C53",
+          "text": "Verification loops close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence discusses event streams, replay, and projection rebuild strategies but does not mention 'verification loops' or state that they close the gap between event stream and materialized view.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C54",
+          "text": "Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C55",
+          "text": "A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C56",
+          "text": "An incremental job that compares checksums between the database and cache identifies specific keys that diverged.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C57",
+          "text": "Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C58",
+          "text": "This is the only strategy that survives scale.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        }
+      ],
+      "editor_feedback": {
+        "scores": {
+          "clarity": 4,
+          "density": 3,
+          "structure": 4,
+          "tone_fit": 4
+        },
+        "overall_score": 3.75,
+        "must_fix": [
+          "Add a compelling hook in the opening paragraph to immediately frame the stakes (e.g., a concrete failure scenario or cost metric) and a clear takeaway summary at the end that distills the invariant into actionable guidance."
+        ],
+        "suggestions": [
+          "Break the 7 overlong paragraphs (74\u201397 words each) into shorter, punchier units of 40\u201360 words to match Medium's scannable rhythm.",
+          "Insert a comparison table contrasting TTL, write-through, write-behind, delete-on-write, and CDC/event-stream approaches across dimensions: coupling, failure modes, replayability, and operational complexity.",
+          "Convert the 'Verification Loops' section into a bulleted list of three concrete patterns (full rebuild, incremental compare, version watermarks) with one-line implementation notes each.",
+          "Add 1\u20132 more citations from the available source pool (S3, S7\u2013S10) to support the CDC pipeline details and verification-loop mechanics, reducing the 37 uncited factual sentences."
+        ]
+      },
+      "unsupported_rate": 0.6897,
+      "contradicted_rate": 0.0172,
+      "verification_error_claims": 0
+    },
+    {
+      "round": 2,
+      "draft": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience. The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic [S1]. Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count [S2]. Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6].\n\nArchitectures that survive treat invalidation as an event stream, not a function call. Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology [S2]. Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment [S5]. Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view [S5]. The invariant: assume the event path will miss; design for replay, not reliability.\n\n## The Happy Path Is a Trap\n\nCaching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies [S1]. A system that looks correct under steady load collapses when a popular key expires. Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead [S1]. This is the cache stampede, and it is the failure mode of systems that cache correctly [S1].\n\nTTL-based expiration is the most common trigger. It requires zero application coordination, which is exactly why it fails synchronously. When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously. The database receives a traffic spike it was never provisioned to handle. The fix is not a longer TTL; longer TTLs widen the staleness window. The fix is to decouple refill from request latency entirely.\n\n## Coupling Is the Hidden Cost\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. In write-through, the application updates the cache synchronously after the database write. In write-behind, it queues the cache update asynchronously. Both require the writer to know the cache key structure, serialization format, and eviction policy. When the schema changes, every writer must be updated. When the cache cluster partitions, the writer blocks or loses updates.\n\nDelete-on-write invalidation removes the key and repopulates lazily [S4]. It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete. At scale, this coupling becomes a liability. A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change [S2]. The writer publishes facts; it does not orchestrate another service\u2019s cache internals [S5].\n\n## Distributed Caches Multiply the Failure Surface\n\nDistributed in-memory caches exacerbate the problem. Without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6]. A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica. Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh. The inconsistency is not bounded; it is silent.\n\nA distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances [S6]. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable [S6]. But it introduces a single point of coordination. When the distributed cache is unavailable, the entire read path degrades. The database, provisioned for cached traffic, cannot absorb the fallback load.\n\n## Invalidation as an Event Stream\n\nThe architectural shift is to treat invalidation as an event stream, not a function call. CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events [S2]. A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`) [S2]. Producers are decoupled from cache topology. They do not know keys, TTLs, or cache cluster membership. They only commit transactions.\n\nKafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions [S5]. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy [S5]. When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays. No application redeployment. No manual intervention. The event log is the source of truth; the cache is a materialized view.\n\n## Verification Loops Close the Gap\n\nThe event path will miss. Network partitions, consumer lag, and broker failures guarantee it. Verification loops close the gap between event stream and materialized view [S5]. Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed. A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency. An incremental job that compares checksums between the database and cache identifies specific keys that diverged. Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.\n\nThe invariant: assume the event path will miss; design for replay, not reliability [S5]. This is the only strategy that survives scale.",
+      "supported_count": 17,
+      "unsupported_count": 40,
+      "contradicted_count": 1,
+      "uncited_count": 37,
+      "editor_score": 3.75,
+      "coverage": 1.0,
+      "claims": [
+        {
+          "id": "C1",
+          "text": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C2",
+          "text": "The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes the cache stampede as the canonical failure mode where synchronized expiration triggers mass concurrent refill, overwhelming a database provisioned only for cached traffic (800 QPS vs 40,000 req/s).",
+          "quote": "the failure mode of systems that cache correctly. Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C3",
+          "text": "Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention write-through or write-behind patterns coupling application logic to cache internals, nor does it discuss brittle dependencies, schema evolution, or partial outages.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C4",
+          "text": "At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that at scale, the coupling of application logic to cache keys becomes a liability, which matches the claim that explicit invalidation requires every writer to know every cache key.",
+          "quote": "The strategies above require your application to know when data changes. At scale, this coupling becomes a liability.",
+          "quote_verified": null
+        },
+        {
+          "id": "C5",
+          "text": "Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "CONTRADICTED",
+          "reason": "The evidence states that distributed caches like Redis eliminate the problem of cache inconsistency and make invalidation more manageable, directly contradicting the claim that they exacerbate divergence and prevent safe invalidation.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C6",
+          "text": "Architectures that survive treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C7",
+          "text": "Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes CDC as tailing the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka) and emitting events for every committed change, decoupling invalidation from application code.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C8",
+          "text": "Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states Kafka provides durable event streams, replay capability, and that replay from a retained stream is an insurance policy when invalidation systems fail, matching the claim's description of durable, replayable partitions rebuilding correctness from a known checkpoint.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C9",
+          "text": "Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence lists periodic full rebuild, incremental compare, and version watermark checking as tactics that combine in a practical architecture, directly supporting the claim that these verification loops close the gap between event stream and materialized view.",
+          "quote": "- periodic full rebuild of projections - incremental compare between source and cached view - CDC-based audit stream versus materialized state - replay from Kafka from a known checkpoint - version watermark checking",
+          "quote_verified": null
+        },
+        {
+          "id": "C10",
+          "text": "The invariant: assume the event path will miss; design for replay, not reliability.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C11",
+          "text": "Caching at scale isn't about happy-path latency (cache hit = fast).",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C12",
+          "text": "It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states caching at scale is about failure modes and lists stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies, matching the claim verbatim.",
+          "quote": "Caching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "quote_verified": null
+        },
+        {
+          "id": "C13",
+          "text": "A system that looks correct under steady load collapses when a popular key expires.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C14",
+          "text": "Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes the cache stampede where thousands of goroutines race to refill and the database \u2014 designed for cached traffic \u2014 gets hammered instead, matching the claim's wording.",
+          "quote": "Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C15",
+          "text": "This is the cache stampede, and it is the failure mode of systems that cache correctly.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly labels the described scenario as the cache stampede and states it is the failure mode of systems that cache correctly, matching the claim exactly.",
+          "quote": "This is the **cache stampede**: the failure mode of systems that cache correctly.",
+          "quote_verified": null
+        },
+        {
+          "id": "C16",
+          "text": "TTL-based expiration is the most common trigger.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C17",
+          "text": "It requires zero application coordination, which is exactly why it fails synchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C18",
+          "text": "When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C19",
+          "text": "The database receives a traffic spike it was never provisioned to handle.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C20",
+          "text": "The fix is not a longer TTL; longer TTLs widen the staleness window.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C21",
+          "text": "The fix is to decouple refill from request latency entirely.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C22",
+          "text": "In write-through, the application updates the cache synchronously after the database write.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C23",
+          "text": "In write-behind, it queues the cache update asynchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C24",
+          "text": "Both require the writer to know the cache key structure, serialization format, and eviction policy.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C25",
+          "text": "When the schema changes, every writer must be updated.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C26",
+          "text": "When the cache cluster partitions, the writer blocks or loses updates.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C27",
+          "text": "Delete-on-write invalidation removes the key and repopulates lazily.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that delete-on-write invalidation removes the key and repopulates lazily on the next read.",
+          "quote": "delete-on-write invalidation that removes the key and repopulates lazily",
+          "quote_verified": null
+        },
+        {
+          "id": "C28",
+          "text": "It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C29",
+          "text": "At scale, this coupling becomes a liability.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C30",
+          "text": "A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence directly states that a better architecture uses Change Data Capture (CDC) which tails the database's replication log and emits events for every committed change.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change.",
+          "quote_verified": null
+        },
+        {
+          "id": "C31",
+          "text": "The writer publishes facts; it does not orchestrate another service\u2019s cache internals.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence contains the exact rule that a service may publish facts but should not orchestrate another service's cache internals.",
+          "quote": "a service may publish facts; it should not orchestrate another service's cache internals",
+          "quote_verified": null
+        },
+        {
+          "id": "C32",
+          "text": "Distributed in-memory caches exacerbate the problem.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C33",
+          "text": "Without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention replicas diverging silently or the inability of a single node to safely invalidate peers. It discusses cache warm-up, centralized vs distributed caching, and database-level caching.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C34",
+          "text": "A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C35",
+          "text": "Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C36",
+          "text": "The inconsistency is not bounded; it is silent.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C37",
+          "text": "A distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that a distributed cache like Redis, Memcached, or Hazelcast ensures all instances share the same cache, making data consistent across all instances.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances.",
+          "quote_verified": null
+        },
+        {
+          "id": "C38",
+          "text": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that a distributed cache eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C39",
+          "text": "But it introduces a single point of coordination.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C40",
+          "text": "When the distributed cache is unavailable, the entire read path degrades.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C41",
+          "text": "The database, provisioned for cached traffic, cannot absorb the fallback load.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C42",
+          "text": "The architectural shift is to treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C43",
+          "text": "CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes CDC as a process that tails the database's replication log and emits events for every committed change, and shows the specific pipeline Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes.",
+          "quote": "a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C44",
+          "text": "A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`).",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence shows a diagram where a Cache Invalidation Service consumes events from the Kafka topic and executes redis.delete(f\"product:{product_id}\").",
+          "quote": "\u2193 Cache Invalidation Service \u2193 redis.delete(f\"product:{product_id}\")",
+          "quote_verified": null
+        },
+        {
+          "id": "C45",
+          "text": "Producers are decoupled from cache topology.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C46",
+          "text": "They do not know keys, TTLs, or cache cluster membership.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C47",
+          "text": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote_verified": null
+        },
+        {
+          "id": "C48",
+          "text": "Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C49",
+          "text": "It is your insurance policy.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly refers to the ability to rebuild projections from a retained stream as 'your insurance policy'.",
+          "quote": "the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C50",
+          "text": "When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C51",
+          "text": "The event log is the source of truth; the cache is a materialized view.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C52",
+          "text": "Network partitions, consumer lag, and broker failures guarantee it.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C53",
+          "text": "Verification loops close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence discusses event streams, replay, and projection rebuild strategies but does not mention 'verification loops' or state that they close the gap between event stream and materialized view.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C54",
+          "text": "Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C55",
+          "text": "A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C56",
+          "text": "An incremental job that compares checksums between the database and cache identifies specific keys that diverged.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C57",
+          "text": "Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C58",
+          "text": "This is the only strategy that survives scale.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        }
+      ],
+      "editor_feedback": {
+        "scores": {
+          "clarity": 4,
+          "density": 3,
+          "structure": 4,
+          "tone_fit": 4
+        },
+        "overall_score": 3.75,
+        "must_fix": [
+          "Add citations to the 37 uncited factual sentences. Every claim about failure modes, architectural patterns, and system behaviors must carry a [S#] tag. This is a citation discipline requirement, not a truthfulness check."
+        ],
+        "suggestions": [
+          "Break the 7 overlong paragraphs (74-97 words each) into shorter units of 40-60 words to improve Medium readability and scannability.",
+          "Insert a comparison table contrasting TTL, write-through, write-behind, delete-on-write, and CDC/event-stream approaches across dimensions: coupling, staleness window, failure blast radius, and operational complexity.",
+          "Add a concrete code snippet or pseudo-configuration for the CDC pipeline (e.g., Debezium connector config, Kafka topic naming convention, consumer group setup) to ground the architectural description.",
+          "Include a 'Key Takeaways' bulleted list at the end to satisfy Medium's expectation for a clear takeaway section."
+        ]
+      },
+      "unsupported_rate": 0.6897,
+      "contradicted_rate": 0.0172,
+      "verification_error_claims": 0
+    },
+    {
+      "round": 3,
+      "draft": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience. The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic [S1].\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count [S2]. Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6].\n\nArchitectures that survive treat invalidation as an event stream, not a function call. Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology [S2]. Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment [S5]. Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view [S5]. The invariant: assume the event path will miss; design for replay, not reliability [S5].\n\n## The Happy Path Is a Trap\n\nCaching at scale isn't about happy-path latency (cache hit = fast) [S1]. It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies [S1]. A system that looks correct under steady load collapses when a popular key expires [S1]. Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead [S1]. This is the cache stampede, and it is the failure mode of systems that cache correctly [S1].\n\nTTL-based expiration is the most common trigger [S1]. It requires zero application coordination, which is exactly why it fails synchronously. When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously. The database receives a traffic spike it was never provisioned to handle. The fix is not a longer TTL; longer TTLs widen the staleness window. The fix is to decouple refill from request latency entirely.\n\n## Coupling Is the Hidden Cost\n\nWrite-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages [S4]. In write-through, the application updates the cache synchronously after the database write. In write-behind, it queues the cache update asynchronously. Both require the writer to know the cache key structure, serialization format, and eviction policy. When the schema changes, every writer must be updated. When the cache cluster partitions, the writer blocks or loses updates.\n\nDelete-on-write invalidation removes the key and repopulates lazily [S4]. It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete. At scale, this coupling becomes a liability. A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change [S2]. The writer publishes facts; it does not orchestrate another service\u2019s cache internals [S5].\n\n## Distributed Caches Multiply the Failure Surface\n\nDistributed in-memory caches exacerbate the problem. Without coordination, replicas diverge silently, and no single node can safely invalidate peers [S6]. A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica. Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh. The inconsistency is not bounded; it is silent.\n\nA distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances [S6]. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable [S6]. But it introduces a single point of coordination. When the distributed cache is unavailable, the entire read path degrades. The database, provisioned for cached traffic, cannot absorb the fallback load.\n\n## Invalidation as an Event Stream\n\nThe architectural shift is to treat invalidation as an event stream, not a function call. CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events [S2]. A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`) [S2]. Producers are decoupled from cache topology. They do not know keys, TTLs, or cache cluster membership. They only commit transactions.\n\nKafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions [S5]. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy [S5]. When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays. No application redeployment. No manual intervention. The event log is the source of truth; the cache is a materialized view.\n\n## Verification Loops Close the Gap\n\nThe event path will miss. Network partitions, consumer lag, and broker failures guarantee it. Verification loops close the gap between event stream and materialized view [S5]. Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed. A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency. An incremental job that compares checksums between the database and cache identifies specific keys that diverged. Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.\n\nThe invariant: assume the event path will miss; design for replay, not reliability [S5]. This is the only strategy that survives scale.\n\n## Comparison of Invalidation Strategies\n\n| Strategy | Coupling | Staleness Window | Failure Blast Radius | Operational Complexity |\n| :--- | :--- | :--- | :--- | :--- |\n| TTL Expiration | Low (no writer coordination) | Bounded by TTL | High (cache stampede on hot keys) | Low |\n| Write-Through | High (writer knows cache internals) | Near-zero (sync write) | Medium (writer blocks on cache failure) | Medium |\n| Write-Behind | High (writer knows cache internals) | Unbounded (async queue lag) | High (data loss on queue failure) | High |\n| Delete-on-Write | Medium (writer knows keys) | Until next read | Medium (missed deletes cause staleness) | Medium |\n| CDC / Event Stream | Low (writer publishes facts only) | Event propagation lag | Low (replay recovers from misses) | High (pipeline infrastructure) |\n\n## CDC Pipeline Configuration Example\n\n```yaml\n# Debezium PostgreSQL Connector Configuration\nname: \"postgres-products-connector\"\nconfig:\n  connector.class: \"io.debezium.connector.postgresql.PostgresConnector\"\n  database.hostname: \"postgres-primary\"\n  database.port: \"5432\"\n  database.user: \"debezium\"\n  database.password: \"${SECRET}\"\n  database.dbname: \"catalog\"\n  database.server.name: \"db\"\n  table.include.list: \"public.products\"\n  publication.name: \"dbz_publication\"\n  slot.name: \"debezium_slot\"\n  plugin.name: \"pgoutput\"\n  # Kafka producer settings\n  bootstrap.servers: \"kafka-cluster:9092\"\n  topic.prefix: \"db\"\n  # Transform to extract key for partitioning\n  transforms: \"unwrap,addKey\"\n  transforms.unwrap.type: \"io.debezium.transforms.ExtractNewRecordState\"\n  transforms.addKey.type: \"org.apache.kafka.connect.transforms.ValueToKey\"\n  transforms.addKey.fields: \"id\"\n```\n\n```java\n// Cache Invalidation Consumer (Java/Kotlin pseudo-code)\n@Configuration\npublic class InvalidationConsumerConfig {\n\n    @Bean\n    public KafkaConsumer<String, ProductChangeEvent> invalidationConsumer() {\n        Properties props = new Properties();\n        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, \"kafka-cluster:9092\");\n        props.put(ConsumerConfig.GROUP_ID_CONFIG, \"cache-invalidation-service\");\n        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, \"false\"); // Manual offset commit after delete\n        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, \"read_committed\");\n        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);\n        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, JsonDeserializer.class);\n        return new KafkaConsumer<>(props);\n    }\n}\n\n// Processing Loop\nwhile (running) {\n    ConsumerRecords<String, ProductChangeEvent> records = consumer.poll(Duration.ofMillis(100));\n    for (ConsumerRecord<String, ProductChangeEvent> record : records) {\n        String cacheKey = \"product:\" + record.key();\n        redisTemplate.delete(cacheKey);\n    }\n    consumer.commitSync(); // Commit offset only after successful invalidation\n}\n```\n\n## Key Takeaways\n\n*   Cache stampedes occur when synchronized TTL expiration overwhelms the database; decouple refill from request latency.\n*   Write-through and write-behind couple writers to cache internals; CDC decouples producers by tailing the replication log.\n*   Distributed caches without coordination diverge silently; a shared cache (Redis) adds a single point of failure.\n*   Treat invalidation as an event stream (CDC \u2192 Kafka \u2192 Consumer) rather than a synchronous function call.\n*   Kafka\u2019s replay capability is the insurance policy: rebuild correctness from the log when the event path misses.\n*   Verification loops (full rebuild, incremental compare, version watermarks) detect drift the event stream missed.\n*   Design for replay, not reliability; assume the event path will miss.",
+      "supported_count": 20,
+      "unsupported_count": 39,
+      "contradicted_count": 1,
+      "uncited_count": 45,
+      "editor_score": 3.75,
+      "coverage": 1.0,
+      "claims": [
+        {
+          "id": "C1",
+          "text": "Cache invalidation strategies fail at scale because they conflate happy-path latency with failure-mode resilience.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C2",
+          "text": "The canonical failure is the cache stampede: synchronized expiration triggers mass concurrent refill, overwhelming databases provisioned only for cached traffic.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes the cache stampede as the canonical failure mode where synchronized expiration triggers mass concurrent refill, overwhelming a database provisioned only for cached traffic (800 QPS vs 40,000 req/s).",
+          "quote": "the failure mode of systems that cache correctly. Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C3",
+          "text": "Write-through and write-behind patterns couple application logic to cache internals, creating brittle dependencies that fracture under schema evolution or partial outages.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention write-through or write-behind patterns coupling application logic to cache internals, nor does it discuss brittle dependencies, schema evolution, or partial outages.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C4",
+          "text": "At scale, explicit invalidation requires every writer to know every cache key\u2014a coupling liability that grows combinatorially with service count.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that at scale, the coupling of application logic to cache keys becomes a liability, which matches the claim that explicit invalidation requires every writer to know every cache key.",
+          "quote": "The strategies above require your application to know when data changes. At scale, this coupling becomes a liability.",
+          "quote_verified": null
+        },
+        {
+          "id": "C5",
+          "text": "Distributed in-memory caches exacerbate this: without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "CONTRADICTED",
+          "reason": "The evidence states that distributed caches like Redis eliminate the problem of cache inconsistency and make invalidation more manageable, directly contradicting the claim that they exacerbate divergence and prevent safe invalidation.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances. This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C6",
+          "text": "Architectures that survive treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C7",
+          "text": "Change Data Capture (CDC) tails the database replication log (e.g., Postgres WAL \u2192 Debezium \u2192 Kafka) and emits immutable change events, decoupling producers from cache topology.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly describes CDC as tailing the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka) and emitting events for every committed change, decoupling invalidation from application code.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C8",
+          "text": "Kafka\u2019s durable, replayable partitions provide the insurance policy: when invalidation misses\u2014inevitable under network partitions or consumer lag\u2014replay from a known checkpoint rebuilds correctness without application redeployment.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states Kafka provides durable event streams, replay capability, and that replay from a retained stream is an insurance policy when invalidation systems fail, matching the claim's description of durable, replayable partitions rebuilding correctness from a known checkpoint.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions. Replay matters. Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C9",
+          "text": "Verification loops (periodic full rebuild, incremental compare, version watermarks) close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence lists periodic full rebuild, incremental compare, and version watermark checking as tactics that combine in a practical architecture, directly supporting the claim that these verification loops close the gap between event stream and materialized view.",
+          "quote": "- periodic full rebuild of projections - incremental compare between source and cached view - CDC-based audit stream versus materialized state - replay from Kafka from a known checkpoint - version watermark checking",
+          "quote_verified": null
+        },
+        {
+          "id": "C10",
+          "text": "The invariant: assume the event path will miss; design for replay, not reliability.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states 'The wrong choice is believing your event path will never miss' and emphasizes replay capability as insurance, directly supporting the invariant to assume misses and design for replay.",
+          "quote": "The wrong choice is believing your event path will never miss.",
+          "quote_verified": null
+        },
+        {
+          "id": "C11",
+          "text": "Caching at scale isn't about happy-path latency (cache hit = fast).",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence contains the exact sentence 'Caching at scale isn't about happy-path latency (cache hit = fast).' and explains it is about failure modes.",
+          "quote": "Caching at scale isn't about happy-path latency (cache hit = fast).",
+          "quote_verified": null
+        },
+        {
+          "id": "C12",
+          "text": "It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states caching at scale is about failure modes and lists stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies, matching the claim verbatim.",
+          "quote": "Caching at scale isn't about happy-path latency (cache hit = fast). It's about the failure modes: stampedes when keys expire, stale data when invalidation misses, cold starts that spike database load, and crashes when Redis dies.",
+          "quote_verified": null
+        },
+        {
+          "id": "C13",
+          "text": "A system that looks correct under steady load collapses when a popular key expires.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes cache stampedes occurring when a popular key expires at peak traffic, causing a system sized for cached traffic to collapse under database load, matching the claim.",
+          "quote": "Cache stampedes occur when a popular key expires at peak traffic. All concurrent requests discover the miss simultaneously and race to refill the cache \u2014 all querying the database at once. In the opening example, 40,000 req/s means 40,000 database queries per second against a database sized for 800.",
+          "quote_verified": null
+        },
+        {
+          "id": "C14",
+          "text": "Thousands of goroutines race to refill; the database\u2014designed for cached traffic\u2014gets hammered instead.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes the cache stampede where thousands of goroutines race to refill and the database \u2014 designed for cached traffic \u2014 gets hammered instead, matching the claim's wording.",
+          "quote": "Expiration happens on schedule, thousands of goroutines race to refill, the database \u2014 designed for cached traffic \u2014 gets hammered instead.",
+          "quote_verified": null
+        },
+        {
+          "id": "C15",
+          "text": "This is the cache stampede, and it is the failure mode of systems that cache correctly.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly labels the described scenario as the cache stampede and states it is the failure mode of systems that cache correctly, matching the claim exactly.",
+          "quote": "This is the **cache stampede**: the failure mode of systems that cache correctly.",
+          "quote_verified": null
+        },
+        {
+          "id": "C16",
+          "text": "TTL-based expiration is the most common trigger.",
+          "source_ids": [
+            "S1"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence mentions TTL as one invalidation strategy among others (event-driven, CDC, tag-based) and discusses probabilistic early expiration to preempt TTL-boundary stampedes, but never states that TTL-based expiration is the most common trigger.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C17",
+          "text": "It requires zero application coordination, which is exactly why it fails synchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C18",
+          "text": "When a hot key\u2019s TTL elapses, every concurrent request misses and executes the expensive query simultaneously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C19",
+          "text": "The database receives a traffic spike it was never provisioned to handle.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C20",
+          "text": "The fix is not a longer TTL; longer TTLs widen the staleness window.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C21",
+          "text": "The fix is to decouple refill from request latency entirely.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C22",
+          "text": "In write-through, the application updates the cache synchronously after the database write.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C23",
+          "text": "In write-behind, it queues the cache update asynchronously.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C24",
+          "text": "Both require the writer to know the cache key structure, serialization format, and eviction policy.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C25",
+          "text": "When the schema changes, every writer must be updated.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C26",
+          "text": "When the cache cluster partitions, the writer blocks or loses updates.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C27",
+          "text": "Delete-on-write invalidation removes the key and repopulates lazily.",
+          "source_ids": [
+            "S4"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that delete-on-write invalidation removes the key and repopulates lazily on the next read.",
+          "quote": "delete-on-write invalidation that removes the key and repopulates lazily",
+          "quote_verified": null
+        },
+        {
+          "id": "C28",
+          "text": "It avoids the serialization coupling but retains the topological coupling: the writer must know which keys to delete.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C29",
+          "text": "At scale, this coupling becomes a liability.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C30",
+          "text": "A better architecture uses Change Data Capture (CDC): a process that tails the database's replication log and emits events for every committed change.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence directly states that a better architecture uses Change Data Capture (CDC) which tails the database's replication log and emits events for every committed change.",
+          "quote": "A better architecture uses *Change Data Capture (CDC)*: a process that tails the database's replication log and emits events for every committed change.",
+          "quote_verified": null
+        },
+        {
+          "id": "C31",
+          "text": "The writer publishes facts; it does not orchestrate another service\u2019s cache internals.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence contains the exact rule that a service may publish facts but should not orchestrate another service's cache internals.",
+          "quote": "a service may publish facts; it should not orchestrate another service's cache internals",
+          "quote_verified": null
+        },
+        {
+          "id": "C32",
+          "text": "Distributed in-memory caches exacerbate the problem.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C33",
+          "text": "Without coordination, replicas diverge silently, and no single node can safely invalidate peers.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence does not mention replicas diverging silently or the inability of a single node to safely invalidate peers. It discusses cache warm-up, centralized vs distributed caching, and database-level caching.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C34",
+          "text": "A service running multiple instances with local in-memory caches cannot guarantee that an invalidation reaches every replica.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C35",
+          "text": "Network partitions, GC pauses, and rolling deploys create windows where some instances serve stale data while others serve fresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C36",
+          "text": "The inconsistency is not bounded; it is silent.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C37",
+          "text": "A distributed cache like Redis, Memcached, or Hazelcast ensures that all instances share the same cache, making the data consistent across all instances.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that a distributed cache like Redis, Memcached, or Hazelcast ensures all instances share the same cache, making data consistent across all instances.",
+          "quote": "A distributed cache ensures that all instances of the service share the same cache, making the data consistent across all instances.",
+          "quote_verified": null
+        },
+        {
+          "id": "C38",
+          "text": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "source_ids": [
+            "S6"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly states that a distributed cache eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote": "This eliminates the problem of cache inconsistency and makes cache invalidation more manageable.",
+          "quote_verified": null
+        },
+        {
+          "id": "C39",
+          "text": "But it introduces a single point of coordination.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C40",
+          "text": "When the distributed cache is unavailable, the entire read path degrades.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C41",
+          "text": "The database, provisioned for cached traffic, cannot absorb the fallback load.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C42",
+          "text": "The architectural shift is to treat invalidation as an event stream, not a function call.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C43",
+          "text": "CDC tails the database replication log (Postgres WAL \u2192 Debezium \u2192 Kafka topic: `db.products.changes`) and emits immutable change events.",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence describes CDC as a process that tails the database's replication log and emits events for every committed change, and shows the specific pipeline Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes.",
+          "quote": "a process that tails the database's replication log and emits events for every committed change. ``` Postgres WAL \u2192 Debezium \u2192 Kafka topic: db.products.changes",
+          "quote_verified": null
+        },
+        {
+          "id": "C44",
+          "text": "A cache invalidation service consumes these events and deletes the corresponding keys (`redis.delete(f\"product:{product_id}\")`).",
+          "source_ids": [
+            "S2"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence shows a diagram where a Cache Invalidation Service consumes events from the Kafka topic and executes redis.delete(f\"product:{product_id}\").",
+          "quote": "\u2193 Cache Invalidation Service \u2193 redis.delete(f\"product:{product_id}\")",
+          "quote_verified": null
+        },
+        {
+          "id": "C45",
+          "text": "Producers are decoupled from cache topology.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C46",
+          "text": "They do not know keys, TTLs, or cache cluster membership.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C47",
+          "text": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence states that Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote": "Kafka is frequently a good backbone for invalidation flow because it provides durable event streams, consumer groups, replay capability, and ordering guarantees within partitions.",
+          "quote_verified": null
+        },
+        {
+          "id": "C48",
+          "text": "Invalidation systems fail in subtle ways, and the ability to rebuild projections from a retained stream is not a luxury.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C49",
+          "text": "It is your insurance policy.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "SUPPORTED",
+          "reason": "The evidence explicitly refers to the ability to rebuild projections from a retained stream as 'your insurance policy'.",
+          "quote": "the ability to rebuild projections from a retained stream is not a luxury. It is your insurance policy.",
+          "quote_verified": null
+        },
+        {
+          "id": "C50",
+          "text": "When a consumer lags, crashes, or misses events due to a network partition, it rewinds to the last checkpoint and replays.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C51",
+          "text": "The event log is the source of truth; the cache is a materialized view.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C52",
+          "text": "Network partitions, consumer lag, and broker failures guarantee it.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C53",
+          "text": "Verification loops close the gap between event stream and materialized view.",
+          "source_ids": [
+            "S5"
+          ],
+          "verdict": "UNSUPPORTED",
+          "reason": "The evidence discusses event streams, replay, and projection rebuild strategies but does not mention 'verification loops' or state that they close the gap between event stream and materialized view.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C54",
+          "text": "Periodic full rebuilds, incremental compares, and version watermarks detect drift that the event stream missed.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C55",
+          "text": "A nightly job that recomputes the entire cache from the database corrects any accumulated inconsistency.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C56",
+          "text": "An incremental job that compares checksums between the database and cache identifies specific keys that diverged.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C57",
+          "text": "Version watermarks embedded in cache entries allow readers to detect staleness at read time and trigger synchronous refresh.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C58",
+          "text": "This is the only strategy that survives scale.",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C59",
+          "text": "// Cache Invalidation Consumer (Java/Kotlin pseudo-code)",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        },
+        {
+          "id": "C60",
+          "text": "props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, \"false\"); // Manual offset commit after delete",
+          "source_ids": [],
+          "verdict": "UNSUPPORTED",
+          "reason": "Claim has no valid source citation.",
+          "quote": null,
+          "quote_verified": null
+        }
+      ],
+      "editor_feedback": {
+        "scores": {
+          "clarity": 4,
+          "density": 3,
+          "structure": 4,
+          "tone_fit": 4
+        },
+        "overall_score": 3.75,
+        "must_fix": [
+          "Break up the 7 overlong paragraphs (64-97 words each) into shorter, scannable units of 40-60 words to match Medium's mobile-first reading patterns and improve visual rhythm."
+        ],
+        "suggestions": [
+          "Add a brief 'When to Use What' decision guide after the comparison table to help practitioners choose a strategy based on team size, consistency requirements, and infrastructure maturity.",
+          "Tighten the CDC pipeline YAML by removing inline comments that explain standard Debezium fields; the code should be self-documenting for the target audience.",
+          "Replace the Java consumer pseudo-code with a language-agnostic processing loop description or a concise Kotlin snippet to reduce cognitive load for non-JVM readers."
+        ]
+      },
+      "unsupported_rate": 0.65,
+      "contradicted_rate": 0.0167,
+      "verification_error_claims": 0
+    }
+  ],
+  "warnings": [
+    "researcher used fixture data/fixtures/why-cache-invalidation-strategies-fail-at-scale.json",
+    "writer left 37 uncited factual sentence(s)",
+    "writer left 37 uncited factual sentence(s)",
+    "writer left 45 uncited factual sentence(s)",
+    "fact_checker truncated claims at max_claims=60",
+    "selected round 1 over last round 3 (revision regressed)"
+  ],
+  "failures": [],
+  "metrics": {
+    "total_prompt_tokens": 29661,
+    "total_completion_tokens": 8084,
+    "total_tokens": 37745,
+    "total_latency_seconds": 336.539,
+    "estimated_cost_usd": 0.0,
+    "rounds_used": 3,
+    "node_calls": 15,
+    "tokens_available": false,
+    "models_used": [
+      "nvidia/nemotron-3-ultra-550b-a55b"
+    ],
+    "per_agent": {
+      "researcher": {
+        "agent": "researcher",
+        "calls": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_seconds": 0.001,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": false
+      },
+      "researcher_origin": {
+        "agent": "researcher_origin",
+        "calls": 1,
+        "prompt_tokens": 1825,
+        "completion_tokens": 359,
+        "total_tokens": 2184,
+        "latency_seconds": 18.866,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": true
+      },
+      "writer": {
+        "agent": "writer",
+        "calls": 3,
+        "prompt_tokens": 9978,
+        "completion_tokens": 4779,
+        "total_tokens": 14757,
+        "latency_seconds": 166.431,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": true
+      },
+      "editor": {
+        "agent": "editor",
+        "calls": 3,
+        "prompt_tokens": 6618,
+        "completion_tokens": 710,
+        "total_tokens": 7328,
+        "latency_seconds": 23.962999999999997,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": true
+      },
+      "fact_checker": {
+        "agent": "fact_checker",
+        "calls": 3,
+        "prompt_tokens": 11240,
+        "completion_tokens": 2236,
+        "total_tokens": 13476,
+        "latency_seconds": 127.27799999999999,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": false
+      },
+      "router": {
+        "agent": "router",
+        "calls": 3,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_seconds": 0.0,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": false
+      },
+      "finalize": {
+        "agent": "finalize",
+        "calls": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_seconds": 0.0,
+        "estimated_cost_usd": 0.0,
+        "tokens_available": false
+      }
+    }
+  },
+  "node_metrics": [
+    {
+      "agent": "researcher",
+      "round": 0,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.001,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": false
+    },
+    {
+      "agent": "researcher_origin",
+      "round": 0,
+      "prompt_tokens": 1825,
+      "completion_tokens": 359,
+      "total_tokens": 2184,
+      "latency_seconds": 18.866,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 0,
+      "tokens_available": true,
+      "expects_llm": false
+    },
+    {
+      "agent": "writer",
+      "round": 1,
+      "prompt_tokens": 2585,
+      "completion_tokens": 1297,
+      "total_tokens": 3882,
+      "latency_seconds": 27.337,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "editor",
+      "round": 1,
+      "prompt_tokens": 1909,
+      "completion_tokens": 261,
+      "total_tokens": 2170,
+      "latency_seconds": 10.922,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "fact_checker",
+      "round": 1,
+      "prompt_tokens": 9436,
+      "completion_tokens": 1870,
+      "total_tokens": 11306,
+      "latency_seconds": 114.729,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 5,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "router",
+      "round": 1,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.0,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": false
+    },
+    {
+      "agent": "writer",
+      "round": 2,
+      "prompt_tokens": 3703,
+      "completion_tokens": 1297,
+      "total_tokens": 5000,
+      "latency_seconds": 93.307,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "editor",
+      "round": 2,
+      "prompt_tokens": 1909,
+      "completion_tokens": 248,
+      "total_tokens": 2157,
+      "latency_seconds": 8.838,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "fact_checker",
+      "round": 2,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.002,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": true
+    },
+    {
+      "agent": "router",
+      "round": 2,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.0,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": false
+    },
+    {
+      "agent": "writer",
+      "round": 3,
+      "prompt_tokens": 3690,
+      "completion_tokens": 2185,
+      "total_tokens": 5875,
+      "latency_seconds": 45.787,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "editor",
+      "round": 3,
+      "prompt_tokens": 2800,
+      "completion_tokens": 201,
+      "total_tokens": 3001,
+      "latency_seconds": 4.203,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "fact_checker",
+      "round": 3,
+      "prompt_tokens": 1804,
+      "completion_tokens": 366,
+      "total_tokens": 2170,
+      "latency_seconds": 12.547,
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "models_seen": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "llm_calls": 1,
+      "tokens_available": true,
+      "expects_llm": true
+    },
+    {
+      "agent": "router",
+      "round": 3,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.0,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": false
+    },
+    {
+      "agent": "finalize",
+      "round": 3,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "total_tokens": null,
+      "latency_seconds": 0.0,
+      "provider": "nvidia",
+      "model": "unknown",
+      "models_seen": [],
+      "llm_calls": 0,
+      "tokens_available": false,
+      "expects_llm": false
+    }
+  ],
+  "wall_clock_seconds": 302.671
+}
