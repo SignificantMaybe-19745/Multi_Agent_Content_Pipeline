@@ -159,6 +159,17 @@ def score_row(
         "quote_failures": report.quote_failures,
         "claims_truncated": report.claims_truncated,
         "verification_failures": report.verification_failures,
+                "claims": [
+            {
+                "id": c.id,
+                "text": c.text,
+                "source_ids": list(c.source_ids),
+                "verdict": c.verdict.value,
+                "reason": c.reason,
+                "quote": c.quote,
+            }
+            for c in report.claims
+        ],
         "scoring_latency_seconds": round(time.perf_counter() - start, 3),
         "candidate_sources": args.candidate_sources,
     }
