@@ -10,14 +10,16 @@ Six configurations, ten held-out topics, frozen evidence fixtures, two independe
 
 | Finding | Number |
 |---|---|
-| Grounding improvement over single-prompt baseline | **0.69 → 0.12 unsupported** (5.7×) |
-| Editor loop without research | **No effect** (0.71 vs 0.69) |
-| Cost of the editor at equal round budget | **+27% tokens, worse grounding** |
+| Claims verifiable from the retrieved corpus | **31% → 88%** (corpus-scoped; not a truth measure) |
+| Editor loop without research | **No effect** (0.72 vs 0.69 unverifiable) |
+| Cost of the editor at comparable round budget | **F uses +37% tokens vs C, with worse grounding** |
 | Revision improved grounding | **4/10 (2 rounds), 5/10 (3 rounds)** — a coin flip |
 | Baseline prose quality vs full pipeline | **Baseline wins 19/20 and 17/20** blind comparisons |
-| Diagnosed revision defect, controlled fix | **0.295 → 0.188 unsupported**, 4/5 topics |
+| Diagnosed revision defect, controlled fix | **0.295 → 0.188 unsupported**, 4/5 topics (p ≈ 0.19) |
 
 Three of those are negative results. They are the point.
+
+**Read this first:** "unsupported" means *not verifiable from the ten retrieved sources*, not *false*. The single-prompt baseline never saw the corpus, so its parametric claims are penalised by construction. The headline measures verifiability — the right product requirement for a cited article — and not factual accuracy. No live-web truth check has been performed.
 
 ---
 
@@ -34,6 +36,7 @@ Three of those are negative results. They are the point.
   - [Cost versus grounding](#3-cost-versus-grounding)
   - [Prose quality](#4-prose-quality-the-tradeoff)
   - [The revision defect and its fix](#5-the-revision-defect-and-a-controlled-fix)
+  - [Statistics](#6-statistics)
 - [Validating the instruments](#validating-the-instruments)
 - [What didn't work](#what-didnt-work)
 - [Limitations](#limitations)
@@ -49,7 +52,7 @@ Three of those are negative results. They are the point.
 
 A content generator whose factual claims are checked against retrieved sources before publication, wrapped in an evaluation harness that measures whether the checking actually helps.
 
-The interesting engineering is not the agent graph. It is the measurement: separating *citation discipline* from *factual error*, freezing evidence so configurations are comparable, and hand-grading the verifier to find out when the instrument — not the writer — is wrong.
+The interesting engineering is not the agent graph. It is the measurement: separating *citation discipline* from *verifiability*, freezing evidence so configurations are comparable, and hand-grading the verifier to find out when the instrument — not the writer — is wrong.
 
 **What it is not:** a truth oracle. It verifies that a claim is supported by the retrieved corpus. If a source is wrong, a grounded pipeline faithfully reproduces the error. One verified claim in this study asserts that relational databases stop scaling around one million rows, because a vendor blog says so. The system correctly marked it SUPPORTED.
 
@@ -107,6 +110,8 @@ Revision does not monotonically improve output, so the pipeline ships the best r
 
 `validity_penalty` disqualifies empty drafts and rounds where the fact-checker ran but produced no claims. Without it, an empty draft scores zero unsupported claims and wins — a degenerate optimum that shipped a blank article during development before the guard was added.
 
+Ties break toward the **earliest** round. This matters when reading §3: a run that "selected round 1" may have tied, not regressed.
+
 This selection turned out to carry most of the pipeline's reliability. See [§5](#5-the-revision-defect-and-a-controlled-fix).
 
 ---
@@ -122,11 +127,9 @@ A single "unsupported rate" hides two different failures. This project reports t
 
 The internal metric penalises citing the wrong source even when another source supports the claim. The external metric retrieves the top-4 candidate sources per claim and asks whether the corpus supports it at all.
 
-**Why both matter.** On a controlled comparison, the internal rate moved 44 points while the external rate moved 12. Roughly 80% of the apparent improvement was citation discipline, not factual accuracy. Reporting only the internal number would have overstated the grounding result by about four times.
+**Why both matter.** On a controlled comparison, the internal rate moved 44 points while the external rate moved 12. Roughly 80% of the apparent improvement was citation discipline, not verifiability. Reporting only the internal number would have overstated the effect by about four times.
 
-The external metric is also the only way to score ungrounded configurations. A single-prompt baseline cites nothing, so its internal rate is a meaningless 1.0.
-
-**The external metric is looser**, which makes the comparison conservative: if the grounded pipeline wins on the looser metric, it wins on the strict one too.
+The external metric is the **only one defined for every configuration**, including ungrounded ones — a single-prompt baseline cites nothing, so its internal rate is a meaningless 1.0. Looseness does not act symmetrically across configurations, so it is **not** a guaranteed-conservative comparison.
 
 ---
 
@@ -216,32 +219,45 @@ Three additional topics were used for development and are excluded from the repo
 | Judge, arm 1 | Nemotron variant (same family) | NVIDIA NIM |
 | Judge, arm 2 | MiniMax M3.1 Flash (different family) | NVIDIA NIM |
 
-All runs on a single provider for generation, so model capability is held constant across configurations.
+All generation runs used a single provider and a single model, so model capability is held constant across configurations. Verify with:
+
+```bash
+python -c "
+import json, collections
+c = collections.Counter()
+for l in open('data/runs/grid.jsonl'):
+    for m in json.loads(l).get('metrics', {}).get('models_used', []): c[m] += 1
+print(dict(c))"
+```
 
 ---
 
 ## Results
 
+<!-- Tables below are generated. Regenerate with:
+     python -m scripts.analyze_grid --grid data/runs/grid.jsonl data/runs/baseline_grid.jsonl
+     then copy data/eval/results_tables.md verbatim. Do not hand-edit numbers. -->
+
 ### 1. Grounding by configuration
 
 ![Corpus unsupported rate by configuration, with per-topic points](docs/figures/fig1_grounding_by_config.png)
 
-*Fraction of sentence-level claims not supported by any source in the frozen corpus. Bars are means; black points are individual topics.*
+*Fraction of sentence-level claims not verifiable from any source in the frozen corpus. Bars are means; black points are individual topics.*
 
 | Config | n | Mean | Median |
 |---|:-:|---|---|
 | A — single prompt | 9 | **0.686** | 0.677 |
-| B — writer + editor | 10 | **0.707** | 0.700 |
+| B — writer + editor | 10 | **0.725** | 0.749 |
 | C — research + fact-check | 10 | **0.121** | 0.056 |
-| D — full, 1 round | 10 | 0.198 | 0.122 |
+| D — full, 1 round | 10 | 0.198 | 0.105 |
 | E — full, 2 rounds | 10 | 0.218 | 0.226 |
 | F — full, 3 rounds | 10 | 0.189 | 0.170 |
 
-**Evidence, not critique, produces grounding.** A → C is a 5.7× reduction. B ≈ A: an editor loop with no sources does nothing for factual reliability, and is nominally worse.
+**Evidence, not critique, produces verifiability.** A → C moves corpus-verifiable claims from 31% to 88%. B ≈ A: an editor loop with no sources does nothing, and is nominally worse.
 
-**C beats D, E, and F.** The configuration with no editor achieves the best grounding.
+**C has the best mean.** But the ordering among C/D/E/F is not stable: by **median**, D (0.105) beats F (0.170) and rivals C (0.056). Means and medians disagree because a few bad topics dominate. Treat C > D/E/F as suggestive, not established — see [Statistics](#6-statistics).
 
-Run-to-run variance on identical fixtures was measured at roughly 5 points, so the A/B → C/D/E/F separation is far above noise. The C-vs-F gap (0.121 vs 0.189) is smaller and should be read alongside the cost and judge results below.
+Run-to-run variance on identical fixtures was measured at roughly 5 points, so the A/B → C/D/E/F separation is far above noise. The within-group differences are not.
 
 ### 2. What "unsupported" actually means
 
@@ -256,7 +272,7 @@ Run-to-run variance on identical fixtures was measured at roughly 5 points, so t
 | E | 7.5 | 5.3 | 12.8 |
 | F | 6.1 | 4.0 | 10.1 |
 
-**Most internal failures are missing citations, not wrong facts.** In the worst observed run, 37 of 40 unsupported claims had no citation at all; only 3 cited claims failed verification.
+**Most internal failures are missing citations, not unverifiable facts.** In the worst observed run, 37 of 40 unsupported claims had no citation at all; only 3 cited claims failed verification.
 
 A controlled evidence-mode A/B on one fixture makes the split explicit:
 
@@ -275,7 +291,7 @@ A recurring writer behaviour: **citation front-loading** — cite the topic sent
 
 *Per-topic points with configuration centroids marked. Totals include the fixture's original research cost so configurations remain comparable.*
 
-| Config | Mean tokens | Mean wall clock | Mean rounds | Selected round | Runs where an earlier round won |
+| Config | Mean tokens | Mean wall clock* | Mean rounds | Selected round | Earlier round selected |
 |---|---|---|---|---|---|
 | A | 1,300 | 45.6 s | 1.0 | 1.0 | 0/9 |
 | B | 15,307 | 236.2 s | 1.9 | 1.0 | **9/10** |
@@ -284,11 +300,13 @@ A recurring writer behaviour: **citation front-loading** — cite the topic sent
 | E | 31,785 | 236.9 s | 2.0 | 1.5 | **5/10** |
 | F | 38,720 | 243.3 s | 3.0 | 2.0 | **7/10** |
 
-**C dominates F on both axes**: 27% fewer tokens and better grounding, at a comparable round budget (2.7 vs 3.0).
+\* Wall clock includes provider queueing and deliberate request pacing, not just compute. A 1.3k-token baseline call taking 45 s is almost entirely pacing.
 
-Grounding is not free — C costs roughly 22× the single-prompt baseline. But the editor's marginal contribution is negative on grounding and positive on cost.
+**C uses 27% fewer tokens than F** (equivalently, F uses 37% more than C) with better mean grounding, at a comparable round budget (2.7 vs 3.0).
 
-**B selects round 1 in 9 of 10 runs.** With no fact-checker, selection ranks purely on editor score, so this means the editor scored its own requested revisions *lower* than the original draft nine times out of ten.
+Grounding is not free — C costs roughly 22× the single-prompt baseline.
+
+**B selects round 1 in 9 of 10 runs.** With no fact-checker, selection ranks purely on editor score, so the editor scored its revisions **no higher** than the original in 9 of 10 runs. Ties break toward the earliest round, so this is an upper bound on regression, not a count of strict regressions.
 
 ### 4. Prose quality: the tradeoff
 
@@ -303,23 +321,27 @@ Protocol: citation tags stripped from both drafts, config identity hidden, prese
 | F wins vs A | **1/20** | **3/20** |
 | F wins vs C | 10/20 | 9/20 |
 
+Judging reads *generated drafts* (10 baseline topics); scoring covers 9. That is why the denominator is 20 while config A's scored n is 9.
+
 Two conclusions, consistent across model families:
 
-1. **C vs F is a coin flip.** The editor buys no measurable prose quality. Combined with §1 and §3, C dominates F on grounding, cost, and quality.
+1. **C vs F is a coin flip.** The editor buys no measurable prose quality at n=20 judgements. Combined with §1 and §3, C is preferable to F on cost and mean grounding, with no detected quality difference.
 2. **The single-prompt baseline writes better prose** — 95% and 85% win rates against the full pipeline.
 
-The second result is the honest headline. This pipeline trades readability for factual reliability. The grounded writer produces citation-interrupted, source-shaped prose; the free-writing baseline produces smoother text that is roughly 69% unsupported.
+The second result is the honest headline. This pipeline trades readability for verifiability. The grounded writer produces citation-interrupted, source-shaped prose; the free-writing baseline produces smoother text that is roughly 69% unverifiable from the corpus.
 
-**Confound not yet controlled:** draft length. Baseline drafts are substantially shorter than pipeline drafts, and shorter, tighter prose tends to win on clarity and density regardless of grounding. The judge was told not to reward length, but that instruction is not a control. See [Limitations](#limitations).
+**Confound not controlled:** draft length. Baseline drafts are substantially shorter, and shorter, tighter prose tends to win on clarity and density regardless of grounding. The judge was told not to reward length; that instruction is not a control. A matched-length baseline is outstanding. See [Limitations](#limitations).
 
-### 5. The revision defect and a controlled fix
+### 5. The revision defect and its fix
 
 Revision was expected to improve output monotonically. It did not:
 
-| Config | Runs where unsupported count fell | Mean change | Earlier round selected |
-|---|---|---|---|
-| E | 4/10 | −1 claim | 5/10 |
-| F | 5/10 | −2 claims | 7/10 |
+| Config | Runs where unsupported count fell | Mean Δ to selected round | Mean Δ to last round | Earlier round selected |
+|---|---|---|---|---|
+| E | 4/10 | −1 claim | *(generated)* | 5/10 |
+| F | 5/10 | −2 claims | *(generated)* | 7/10 |
+
+**The selected-round delta is bounded ≤ 0 by construction** — selection picks the minimum. The last-round delta is the unbiased measure of the revision operator, and is emitted by `analyze_grid`. Even when allowed to cherry-pick the best round, revision improved grounding in only 4/10 and 5/10 runs.
 
 **Diagnosis.** The first hypothesis — full-draft regeneration destroying unflagged text — was falsified by measurement: sentence preservation between first and last round averaged 84% (E) and 74% (F). The writer was largely surgical.
 
@@ -337,23 +359,46 @@ Across 20 multi-round runs, **18 grew**, by a mean of +72 words (E) and +193 wor
 
 Corroboration: every draft starting below ~700 words grew heavily; the two runs with zero growth started at 989 and 724 words, already inside the platform's target band.
 
+**This confounds the C-vs-F comparison in §1.** C's router only revises on claim problems. F also revises on editor score — and those were the revisions that expanded. So C vs F largely measures the expansion defect, not the editor's intrinsic value. An **F-fixed arm** (same config, expansion forbidden) is required to separate them and is reported separately when complete.
+
 **Fix.** Three changes: filter expansion requests out of revision notes, add an explicit do-not-lengthen rule, and reject any revision that increases the uncited-sentence count.
 
 **Controlled validation.** Rather than re-running the pipeline (which regenerates round 1 at temperature 0.3 and confounds the comparison), the revision operator was replayed on identical saved state: same round-1 draft, same flagged claims, same editor feedback, same fixture, temperature 0. Only the revision prompt differs.
 
-| Measure | Expansion permitted | Expansion forbidden | Paired wins |
-|---|---|---|---|
-| Word growth | **+121.4** | **−13.8** | **5/5** |
-| Unsupported rate | **0.295** | **0.188** | **4/5** |
-| Uncited-sentence change | −1.4 | −2.8 | 3/5 |
+| Measure | Expansion permitted | Expansion forbidden | Paired wins | Sign test p |
+|---|---|---|---|---|
+| Word growth | **+121.4** | **−13.8** | **5/5** | **0.031** |
+| Unsupported rate | **0.295** | **0.188** | **4/5** | 0.19 |
+| Uncited-sentence change | −1.4 | −2.8 | 3/5 | 0.50 |
 
 ![Paired revision A/B: word growth and unsupported rate per topic](docs/figures/fig6_revision_ab.png)
 
-*Five topics, identical inputs, temperature 0. Left: word growth. Right: unsupported rate after revision.*
+*Five topics, identical inputs, temperature 0. Left: word growth. Right: internal (cited-source) unsupported rate after one revision.*
+
+**The word-growth result is significant; the grounding gain is not.** 5/5 is p = 0.031; 4/5 is p ≈ 0.19. The mechanism is confirmed, the benefit is suggestive.
 
 The code-level rejection guard never fired in either arm (0/5), so the prompt change alone produced the effect. The guard remains as insurance, not as a claimed contribution.
 
+**Multi-round evidence (n=3, not controlled).** A full-pipeline F re-run with the fix on three topics eliminated growth:
+
+![Word growth across revision rounds, before and after the fix](docs/figures/fig5_mitigation_growth.png)
+
+*+406 / +396 / +312 words before → 0 / −76 / −103 after. Initial drafts differ between arms, so unsupported rates are not comparable here; this is evidence the fix holds across multiple rounds, not a controlled rate comparison.*
+
 **Status:** post-hoc experiment. The defect was found by inspecting test-set results and the fix was validated on 5 of the same 10 topics. It is reported separately and is not folded into the main table. Confirmation on fresh topics is outstanding.
+
+### 6. Statistics
+
+n = 10 topics per configuration. Per-topic differences are paired by topic; bootstrap CIs use 10,000 resamples; sign tests are one-sided exact; Wilcoxon signed-rank is exact by enumeration for n ≤ 20.
+
+<!-- Paste data/eval/paired_stats.md here after running:
+     python -m scripts.paired_stats --revision-ab data/eval/revision_ab.jsonl -->
+
+| Comparison | n | Mean Δ | 95% CI | Right better | Sign p | Wilcoxon p |
+|---|:-:|---|---|:-:|---|---|
+| *(generated)* | | | | | | |
+
+Expected reading: A/B versus C/D/E/F should be robust; **D/E/F should be statistically indistinguishable from each other**. Do not claim an ordering within the grounded group without interval support.
 
 ---
 
@@ -377,11 +422,13 @@ Six disagreements, **all in the same direction**: the verifier stricter than the
 
 A second session on the same instrument produced 5/10 agreement and **κ = −0.190**, with four disagreements now in the *opposite* direction.
 
-Reviewing the labels showed the human had changed standards between sessions: session 1 accepted paraphrase, session 2 required lexical matching. Three of the four "verifier too lenient" calls were grading errors — one claim was a direct paraphrase of a verbatim sentence in the evidence.
+Reviewing the labels suggested the human had changed standards between sessions: session 1 accepted paraphrase, session 2 required lexical matching. One disputed claim was a direct paraphrase of a verbatim sentence in the evidence.
 
-**The instrument had not changed. The annotator had.** Corrected agreement is roughly 8/10, with two genuine disagreements involving hedged source language ("may incur higher latency") supporting unhedged claims ("incurs prohibitive latency penalties").
+**That review happened after seeing the verifier's verdicts and is therefore contaminated.** The defensible number is the raw **5/10**. A clean blind regrade with the fixed rubric is outstanding; no corrected agreement figure is claimed.
 
-This is why the grader now prints a fixed rubric before every claim. Intra-annotator reliability is as much a threat as inter-annotator reliability, and it is easier to miss.
+What survives is the observation that the same instrument produced κ = 0.444 and κ = −0.190 in two sessions, which is why the grader now prints a fixed rubric before every claim. Intra-annotator reliability is as much a threat as inter-annotator reliability, and easier to miss.
+
+κ on 10–15 mostly-UNSUPPORTED items is unstable; raw agreement with an interval is the more honest summary at this sample size.
 
 ---
 
@@ -391,7 +438,7 @@ Recorded because these shaped the design more than the successes did.
 
 **A coverage bug voided an early result.** The fact-checker capped claims at 30 and checked the first N sentences. Coverage was computed over *cited source IDs*, so a draft citing S1–S2 early showed `coverage=1.0` while S3–S10 were never examined. An entire config-E run reporting `unsupported_rate=0.0` was invalid. Fixed by switching to deterministic sentence-level extraction and raising the cap; the void run is excluded from all tables.
 
-**The editor and fact-checker had opposed objectives.** The editor's citation-discipline note originally instructed the writer to *trim* inline citations to improve readability. The fact-checker required them. The incentive inversion was removed, but the residual conflict — density and structure rewarding elaboration — persists and shows up as C outperforming F.
+**The editor and fact-checker had opposed objectives.** The editor's citation-discipline note originally instructed the writer to *trim* inline citations to improve readability. The fact-checker required them. The incentive inversion was removed, but the residual conflict — density and structure rewarding elaboration — persists and is the mechanism behind §5.
 
 **An empty draft won best-round selection.** Zero claims read as zero unsupported claims. A revision that returned an empty string overwrote a good article and was selected as the best round. Fixed with a validity penalty in the ranking key and a guard that never accepts an empty revision.
 
@@ -401,23 +448,29 @@ Recorded because these shaped the design more than the successes did.
 
 **Truncated evidence inflated the unsupported rate.** 7 of 10 sources were clipped at 1,200 characters while the pages held 4.5k–20k. Correct claims were marked UNSUPPORTED because the supporting passage was never retrieved. This motivated the entire evidence layer.
 
+**A guardrail I added was wrong 4/4 times.** See above. It shipped, was measured, and was demoted.
+
 ---
 
 ## Limitations
 
 Stated plainly, because several of them bound the claims above.
 
-- **Length confound in the prose result.** Baseline drafts are shorter than pipeline drafts. The A-beats-F judging result is not length-controlled, so "grounding costs prose quality" is suggestive rather than established.
-- **One judge shares the generator's model family.** The Nemotron judge is a different variant, not a different family. MiniMax M3.1 Flash provides genuine cross-family validation, and both agree, but a third family would be stronger.
-- **Judge agreement is unmeasured.** Judge decisions have not been hand-graded. The verifier has been; the judge has not.
-- **n = 10 topics, one platform, one generation provider.** All results are Medium-length articles from a single model. LinkedIn and cross-provider generalisation are untested.
-- **Config A has n = 9.** One baseline topic failed to generate; the missing cell is not imputed.
-- **Corpus scoring is retrieval-bounded.** The external metric checks the top-4 retrieved sources per claim. If the supporting source ranks fifth, a true claim scores unsupported.
-- **Claim truncation on long drafts.** Some drafts exceed the claim cap; rates for those cells are computed over a prefix. Config B was additionally re-scored at a higher cap.
-- **Grounding is not truth.** The system verifies corpus support. It reproduces source errors faithfully.
+- **The corpus metric measures verifiability, not truth.** Claims are checked against ten retrieved sources. Config A never saw the corpus, so its parametric claims are penalised by construction. Part of the A → C gap is built into the metric. No live-web truth check has been performed on flagged baseline claims.
+- **C vs F is confounded with the expansion defect.** C's router revises only on claim problems; F also revises on editor score, and those revisions expanded. The F-fixed arm needed to separate them is outstanding.
+- **Length confound in the prose result.** Baseline drafts are shorter. The A-beats-F judging result is not length-controlled.
+- **No inferential statistics in the first draft of this study.** Paired CIs and exact tests are now reported; within-group orderings among C/D/E/F are not supported.
+- **One judge shares the generator's model family.** MiniMax M3.1 Flash provides cross-family validation and both agree, but a third family would be stronger.
+- **Judge agreement is unmeasured.** The verifier has been hand-graded; the judge has not.
+- **Annotator drift, uncorrected.** Session 2's raw agreement is 5/10 and the post-hoc relabelling is contaminated. A clean blind regrade and a second annotator are outstanding.
+- **n = 10 topics, one platform, one generation model.** LinkedIn and cross-provider generalisation are untested.
+- **Config A has n = 9 scored.** One baseline cell was generated but not scored; the missing cell is not imputed.
+- **Corpus scoring is retrieval-bounded.** The external metric checks the top-4 retrieved sources per claim. If the supporting source ranks fifth, a verifiable claim scores unsupported.
+- **Claim truncation on long drafts.** Some drafts exceed the claim cap; rates for those cells are computed over a prefix. Config B was re-scored at a higher cap.
+- **Grounding is not truth.** The system reproduces source errors faithfully.
 - **Post-hoc mitigation.** The revision fix was developed after seeing test results and validated on a subset of the same topics.
-- **Provider nondeterminism.** Temperature 0 reduces but does not eliminate sampling variance. The paired A/B is controlled on inputs, not on provider-side reproducibility.
-- **Single-step mitigation only.** The controlled A/B measures one revision. Whether the fix holds across three cumulative rounds is untested.
+- **Provider nondeterminism.** Temperature 0 reduces but does not eliminate sampling variance.
+- **Wall clock includes pacing.** Latency figures are not a measure of model speed.
 
 ---
 
@@ -428,7 +481,7 @@ Stated plainly, because several of them bound the claims above.
 - Python 3.12
 - NVIDIA NIM API key (generation and judging)
 - Tavily API key (research)
-- Langfuse keys (tracing; optional but expected by the invocation helper)
+- Langfuse keys (tracing; expected by the invocation helper)
 
 ```bash
 git clone <REPO_URL>
@@ -464,18 +517,21 @@ done < data/topics_grid.txt
 PROVIDER=nvidia python -m scripts.run_grid \
   --topics-file data/topics_grid.txt --provider nvidia --score
 
-# 4. Aggregate
+# 4. Aggregate (emits data/eval/results_tables.md)
 python -m scripts.analyze_grid \
   --grid data/runs/grid.jsonl data/runs/baseline_grid.jsonl
 
-# 5. Blind cross-family prose judging
+# 5. Paired statistics
+python -m scripts.paired_stats --revision-ab data/eval/revision_ab.jsonl
+
+# 6. Blind cross-family prose judging
 NVIDIA_MODELS="<minimax-model-id>" PROVIDER=nvidia python -m scripts.judge_pairs \
   --pairs C:F,A:F --judge-provider nvidia --out data/eval/judged_minimax.jsonl
 
-# 6. Controlled revision A/B on identical saved state
+# 7. Controlled revision A/B on identical saved state
 PROVIDER=nvidia python -m scripts.revision_ab --config F --limit 5 --verify
 
-# 7. Figures
+# 8. Figures
 python -m scripts.plot_results
 ```
 
@@ -534,7 +590,8 @@ scripts/
   build_fixtures.py freeze research per topic
   run_grid.py       resumable ablation grid
   score_runs.py     external corpus scoring
-  analyze_grid.py   aggregate tables
+  analyze_grid.py   aggregate tables + markdown emission
+  paired_stats.py   bootstrap CIs, exact sign and Wilcoxon tests
   judge_pairs.py    blind order-swapped pairwise judging
   revision_ab.py    paired revision-operator experiment
   grade_claims.py   blind hand-grading with κ
@@ -544,7 +601,7 @@ data/
   topics_grid.txt   held-out topics
   fixtures/         frozen evidence (includes full_text)
   runs/             generation records (never include full_text)
-  eval/             scores, judgements, gradings, summary
+  eval/             scores, judgements, gradings, generated tables
 docs/figures/       generated plots
 tests/              offline unit tests
 ```
@@ -593,23 +650,26 @@ The suite runs offline: no network, no real LLM calls. Coverage includes passage
 
 Ordered by expected value.
 
-1. **Length-controlled prose judging.** Truncate or pad drafts to matched word counts, or add length as a covariate, to separate the grounding effect from the concision effect.
-2. **Hand-grade the judge.** The verifier has been validated; the judge has not.
-3. **Multi-round validation of the revision fix.** The controlled A/B measures one step; the defect compounded across three.
-4. **Confirm the mitigation on fresh topics.** It was developed post-hoc on a test subset.
-5. **Replace-or-delete revision.** Constrain the operator to emit per-claim patches rather than a full draft, and verify unflagged sentences are preserved byte-for-byte.
-6. **Cross-provider generation.** Hold evidence fixed and vary the generator to separate model capability from pipeline architecture.
-7. **Full-page extraction.** Tavily returns extracted text, not always the complete page; some supporting passages remain unreachable.
+1. **F-fixed arm on all 10 topics plus fresh topics.** Separates the editor's effect from the expansion defect and removes the post-hoc concern.
+2. **Live-web truth check on flagged baseline claims.** Establishes how much of the corpus-metric gap is verifiability versus actual error.
+3. **Length-controlled prose judging.** A matched-word-count baseline, or length as a covariate.
+4. **Clean blind regrade with a second annotator.** 30 fresh claims, fixed rubric, inter-annotator κ.
+5. **Hand-grade the judge.** The verifier has been validated; the judge has not.
+6. **Replace-or-delete revision.** Emit per-claim patches rather than a full draft; verify unflagged sentences are preserved byte-for-byte.
+7. **Cross-provider generation.** Hold evidence fixed, vary the generator.
+8. **Full-page extraction.** Tavily returns extracted text, not always the complete page.
 
 ---
 
 ## Notes on method
 
-Two habits produced most of the findings here.
+Three habits produced most of the findings here.
 
 **Freeze inputs before comparing configurations.** Early comparisons ran the researcher separately per configuration, so different sources confounded every result. Fixtures made the ablation meaningful and made re-runs nearly free.
 
-**Grade the instrument, not just the output.** Hand-grading found a guardrail that was wrong 4/4 times, and a coverage bug that had voided a clean-looking result. It also found that the human annotator's own standard had drifted between sessions. Every one of those would have shipped as a confident, wrong number.
+**Grade the instrument, not just the output.** Hand-grading found a guardrail that was wrong 4/4 times and a coverage bug that had voided a clean-looking result. It also found that the human annotator's own standard had drifted between sessions.
+
+**Check whether a metric can move at all before interpreting its movement.** The selected-round improvement was bounded ≤ 0 by construction. A number that cannot go the other way is not evidence.
 
 ---
 

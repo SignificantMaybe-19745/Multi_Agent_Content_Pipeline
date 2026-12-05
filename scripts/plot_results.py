@@ -1,6 +1,7 @@
 """Generate the figures for the write-up from frozen result files."""
 
 from __future__ import annotations
+import textwrap
 
 import argparse
 import json
@@ -71,7 +72,7 @@ def main() -> None:
         vals = by_cfg_scores[cfg]
         ax.bar(i, sum(vals) / len(vals), color=COLORS.get(cfg, "#777"), alpha=0.75, width=0.6)
         ax.scatter([i] * len(vals), vals, s=14, color="black", zorder=3, alpha=0.6)
-        ax.text(i, sum(vals) / len(vals) + 0.02, f"{sum(vals)/len(vals):.2f}", ha="center", fontsize=9)
+        ax.text(i, max(vals) + 0.03, f"{sum(vals)/len(vals):.2f}", ha="center", fontsize=9)
     ax.set_xticks(range(len(cfgs)))
     ax.set_xticklabels([f"{c}\n(n={len(by_cfg_scores[c])})" for c in cfgs])
     ax.set_ylabel("Corpus unsupported rate")
@@ -103,6 +104,7 @@ def main() -> None:
     save(fig, out_dir, "fig2_failure_decomposition.png")
 
     # Fig 3 — cost vs grounding
+    
     fig, ax = plt.subplots(figsize=(7, 4.5))
     for cfg in sorted(by_cfg_scores):
         pts = [(tokens.get((cfg, r["topic"])), r["corpus_unsupported_rate"])
@@ -116,7 +118,7 @@ def main() -> None:
                    color=COLORS.get(cfg, "#777"), edgecolor="black", zorder=4)
     ax.set_xlabel("Total tokens (incl. fixture research cost)")
     ax.set_ylabel("Corpus unsupported rate")
-    ax.set_title("Cost vs grounding — C dominates F")
+    ax.set_title("Cost vs grounding ")
     ax.legend(title="config", fontsize=8)
     ax.grid(alpha=0.3)
     save(fig, out_dir, "fig3_cost_vs_grounding.png")
@@ -125,20 +127,23 @@ def main() -> None:
     judge_files = args.judges or sorted(str(p) for p in Path("data/eval").glob("judged_*.jsonl"))
     if judge_files:
         pairs = ["A:F", "C:F"]
+        judge_colors = ["#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e"]
         fig, ax = plt.subplots(figsize=(7, 4))
-        width = 0.35
+        width = 0.8 / max(1, len(judge_files))
         for j, path in enumerate(judge_files):
             rows = load(path)
             name = Path(path).stem.replace("judged_", "")
+            color = judge_colors[j % len(judge_colors)]
             for k, pair in enumerate(pairs):
                 left, right = pair.split(":")
                 sub = [r for r in rows if {r["left"], r["right"]} == {left, right}]
                 if not sub:
                     continue
                 right_wins = sum(1 for r in sub if r["winner_config"] == right)
-                ax.bar(k + j * width - width/2, right_wins / len(sub), width,
-                       label=name if k == 0 else None, alpha=0.85)
-                ax.text(k + j * width - width/2, right_wins/len(sub) + 0.02,
+                xpos = k + (j - (len(judge_files) - 1) / 2) * width
+                ax.bar(xpos, right_wins / len(sub), width, label=name if k == 0 else None,
+                       color=color, alpha=0.9)
+                ax.text(xpos, right_wins / len(sub) + 0.02,
                         f"{right_wins}/{len(sub)}", ha="center", fontsize=8)
         ax.axhline(0.5, linestyle="--", color="black", alpha=0.5)
         ax.set_xticks(range(len(pairs)))
@@ -177,7 +182,7 @@ def main() -> None:
             ax.grid(axis="y", alpha=0.3)
             save(fig, out_dir, "fig5_mitigation_growth.png")
 
-        # Fig 6 — paired revision A/B on identical inputs
+    # Fig 6 — paired revision A/B on identical inputs
     ab = load("data/eval/revision_ab.jsonl")
     if ab:
         paired: dict[str, dict[str, Any]] = defaultdict(dict)
@@ -185,19 +190,22 @@ def main() -> None:
             paired[row["topic"]][row["arm"]] = row
         topics = [t for t, arms in paired.items() if len(arms) == 2]
         if topics:
-            fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+            fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
             x = range(len(topics))
-            for ax, field, title in (
-                (axes[0], "word_growth", "Word growth"),
-                (axes[1], "unsupported_rate", "Unsupported rate after revision"),
-            ):
-                base = [paired[t]["baseline"][field] for t in topics]
+            panels = (
+                (axes[0], "word_growth", "Word growth across one revision"),
+                (axes[1], "unsupported_rate", "Unsupported rate (internal, cited-source scope)"),
+            )
+            for ax, field, title in panels:
+                base = [paired[t]["baseline"].get(field, 0) for t in topics]
                 fixed = [paired[t]["no_expansion"].get(field, 0) for t in topics]
                 ax.bar([i - 0.2 for i in x], base, 0.4, label="expansion allowed", color="#d62728")
                 ax.bar([i + 0.2 for i in x], fixed, 0.4, label="expansion forbidden", color="#2ca02c")
                 ax.axhline(0, color="black", linewidth=0.8)
                 ax.set_xticks(list(x))
-                ax.set_xticklabels([t[:22] for t in topics], rotation=25, ha="right", fontsize=7)
+                ax.set_xticklabels(
+                    ["\n".join(textwrap.wrap(t, 20)) for t in topics], fontsize=7
+                )
                 ax.set_title(title, fontsize=10)
                 ax.grid(axis="y", alpha=0.3)
                 ax.legend(fontsize=8)

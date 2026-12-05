@@ -145,14 +145,16 @@ def main() -> None:
                 "rounds_mean": mean(rounds),
                 "regressed": regressed,
                 "truncated": truncated,
+                "selected_mean": mean(selected),
             }
         )
 
     print("\n" + "=" * 96)
-    print("TABLE 3 — Revision effect within multi-round runs (round 1 -> selected)")
+    print("TABLE 3 — Revision effect: selected round (biased) vs last round (unbiased)")
     print("=" * 96)
-    for cfg in ("E", "F"):
-        deltas = []
+    print(f"{'CFG':<4} {'n':<4} {'sel_delta':<11} {'last_delta':<12} {'sel_improved':<14} {'last_improved':<14}")
+    for cfg in ("B", "C", "E", "F"):
+        sel_deltas, last_deltas = [], []
         for r in by_config.get(cfg, []):
             gen = r["gen"]
             if not gen:
@@ -160,13 +162,20 @@ def main() -> None:
             snaps = sorted(gen.get("round_snapshots", []), key=lambda s: s["round"])
             if len(snaps) < 2:
                 continue
-            first = snaps[0]
-            best = next((s for s in snaps if s["round"] == gen.get("selected_round")), snaps[-1])
-            deltas.append(best["unsupported_count"] - first["unsupported_count"])
-        if deltas:
-            improved = sum(1 for d in deltas if d < 0)
-            print(f"{cfg}: n={len(deltas)} mean_delta={mean(deltas)} improved={improved}/{len(deltas)}")
-            summary[cfg]["revision_delta_mean"] = mean(deltas)
+            first, last = snaps[0], snaps[-1]
+            best = next((s for s in snaps if s["round"] == gen.get("selected_round")), last)
+            sel_deltas.append(best["unsupported_count"] - first["unsupported_count"])
+            last_deltas.append(last["unsupported_count"] - first["unsupported_count"])
+        if sel_deltas:
+            print(
+                f"{cfg:<4} {len(sel_deltas):<4} {str(mean(sel_deltas)):<11} {str(mean(last_deltas)):<12} "
+                f"{sum(1 for d in sel_deltas if d < 0)}/{len(sel_deltas):<12} "
+                f"{sum(1 for d in last_deltas if d < 0)}/{len(last_deltas):<12}"
+            )
+            summary[cfg]["revision_selected_delta"] = mean(sel_deltas)
+            summary[cfg]["revision_last_delta"] = mean(last_deltas)
+            summary[cfg]["revision_last_improved"] = sum(1 for d in last_deltas if d < 0)
+            summary[cfg]["revision_n"] = len(last_deltas)
 
     print("\n" + "=" * 96)
     print("TABLE 4 — Worst 8 cells by corpus rate")
@@ -185,6 +194,27 @@ def main() -> None:
         print("\nWARNING: no config A rows scored — you still have no baseline comparison")
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    md = ["# Results tables (generated — do not hand-edit)\n"]
+    md.append("## Grounding by configuration\n")
+    md.append("| Config | n | Corpus mean | Corpus median | Internal mean | Uncited | Cited fail |")
+    md.append("|---|:-:|---|---|---|---|---|")
+    for cfg in sorted(summary):
+        s = summary[cfg]
+        md.append(
+            f"| {cfg} | {s['n']} | {s['corpus_mean']} | {s['corpus_median']} | "
+            f"{s['internal_mean']} | {s['uncited_mean']} | {s['cited_fail_mean']} |"
+        )
+    md.append("\n## Cost and revision\n")
+    md.append("| Config | Tokens | Wall (s) | Rounds | Selected | Earlier round won | Truncated |")
+    md.append("|---|---|---|---|---|:-:|:-:|")
+    for cfg in sorted(summary):
+        s = summary[cfg]
+        md.append(
+            f"| {cfg} | {s.get('tokens_mean')} | {s.get('wall_mean')} | {s.get('rounds_mean')} | "
+            f"{s.get('selected_mean', '')} | {s.get('regressed', 0)} | {s.get('truncated', 0)} |"
+        )
+    Path("data/eval/results_tables.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print("Saved data/eval/results_tables.md — paste these into the README verbatim")
     Path(args.out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\nSaved {args.out}")
 
