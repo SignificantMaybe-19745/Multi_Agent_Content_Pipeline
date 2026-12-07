@@ -17,9 +17,8 @@ Six configurations, ten held-out topics, frozen evidence fixtures, two independe
 | Baseline prose quality vs full pipeline | **Baseline wins 19/20 and 17/20** blind comparisons |
 | Diagnosed revision defect, controlled fix | **0.295 → 0.188 unsupported**, 4/5 topics (p ≈ 0.19) |
 
-Three of those are negative results. They are the point.
 
-**Read this first:** "unsupported" means *not verifiable from the ten retrieved sources*, not *false*. The single-prompt baseline never saw the corpus, so its parametric claims are penalised by construction. The headline measures verifiability — the right product requirement for a cited article — and not factual accuracy. No live-web truth check has been performed.
+**NOTE:** "unsupported" means *not verifiable from the ten retrieved sources*, not *false*. The single-prompt baseline never saw the corpus, so its parametric claims are penalised by construction. The headline measures verifiability i.e the right product requirement for a cited article and not factual accuracy. No live-web truth check has been performed.
 
 ---
 
